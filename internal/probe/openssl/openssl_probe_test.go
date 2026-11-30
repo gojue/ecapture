@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cilium/ebpf/btf"
 	manager "github.com/gojue/ebpfmanager"
 
 	"github.com/gojue/ecapture/v2/assets"
@@ -41,6 +42,41 @@ func TestNewProbe(t *testing.T) {
 	}
 	if probe.Name() != "OpenSSL" {
 		t.Errorf("Name() = %v, want 'OpenSSL'", probe.Name())
+	}
+}
+
+func TestTLSRelocationTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, asset string
+		android     bool
+		wantKernel  bool
+	}{
+		{"android-core", "bytecode/boringssl_a_13_kern_core.o", true, true},
+		{"android-noncore", "bytecode/boringssl_a_13_kern_noncore.o", true, false},
+		{"linux-core", "bytecode/openssl_3_0_0_kern_core.o", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := NewConfig()
+			cfg.IsAndroid = tc.android
+			probe := &Probe{config: cfg}
+			opts, err := probe.getManagerOptions(tc.asset)
+			if tc.wantKernel && errors.Is(err, btf.ErrNotSupported) {
+				t.Skip("host has no kernel BTF")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := opts.VerifierOptions.Programs.KernelTypes
+			if (spec != nil) != tc.wantKernel {
+				t.Fatalf("explicit kernel types = %t, want %t", spec != nil, tc.wantKernel)
+			}
+			if spec != nil {
+				var sock *btf.Struct
+				if err := spec.TypeByName("sock", &sock); err != nil {
+					t.Fatalf("kernel types for connection probes: %v", err)
+				}
+			}
+		})
 	}
 }
 

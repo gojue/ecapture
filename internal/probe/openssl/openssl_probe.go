@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
 	manager "github.com/gojue/ebpfmanager"
 	"golang.org/x/sys/unix"
 
@@ -141,7 +142,11 @@ func (p *Probe) Start(ctx context.Context) error {
 	}
 
 	// Initialize eBPF manager
-	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), p.getManagerOptions()); err != nil {
+	opts, err := p.getManagerOptions(bpfFileName)
+	if err != nil {
+		return errors.NewEBPFLoadError("openssl CO-RE target BTF", err)
+	}
+	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), opts); err != nil {
 		return errors.NewEBPFLoadError("openssl manager init", err)
 	}
 
@@ -704,7 +709,7 @@ func (p *Probe) setupManager() error {
 }
 
 // getManagerOptions returns eBPF manager options.
-func (p *Probe) getManagerOptions() manager.Options {
+func (p *Probe) getManagerOptions(assetName string) (manager.Options, error) {
 	opts := manager.Options{
 		DefaultKProbeMaxActive: 512,
 		VerifierOptions: ebpf.CollectionOptions{
@@ -716,6 +721,16 @@ func (p *Probe) getManagerOptions() manager.Options {
 			Cur: math.MaxUint64,
 			Max: math.MaxUint64,
 		},
+	}
+
+	if p.config.IsAndroid && strings.HasSuffix(assetName, "_core.o") {
+		// Android TLS probes relocate against core kernel types. Giving the
+		// loader vmlinux explicitly avoids parsing unrelated vendor modules.
+		kernelTypes, err := btf.LoadKernelSpec()
+		if err != nil {
+			return manager.Options{}, fmt.Errorf("load vmlinux BTF: %w", err)
+		}
+		opts.VerifierOptions.Programs.KernelTypes = kernelTypes
 	}
 
 	// Add constant editors if kernel supports global variables
@@ -758,7 +773,7 @@ func (p *Probe) getManagerOptions() manager.Options {
 		}
 	}
 
-	return opts
+	return opts, nil
 }
 
 func (p *Probe) DecodeFun(em *ebpf.Map) (domain.EventDecoder, bool) {
