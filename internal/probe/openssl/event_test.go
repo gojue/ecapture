@@ -21,9 +21,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gojue/ecapture/v2/internal/domain"
-
 	"golang.org/x/sys/unix"
+
+	"github.com/gojue/ecapture/v2/internal/domain"
 )
 
 func TestEvent_DecodeFromBytes(t *testing.T) {
