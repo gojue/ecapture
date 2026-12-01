@@ -16,6 +16,9 @@
 // ssl_st->wbio
 #define SSL_ST_WBIO 0x20
 
+// ssl_st->server (bit zero; also used by SSL_is_server)
+#define BSSL__SSL_ST_SERVER 0xa4
+
 // ssl_st->s3
 #define SSL_ST_S3 0x30
 
