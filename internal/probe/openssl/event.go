@@ -204,7 +204,11 @@ func (e *Event) StringHex() string {
 		direction = "READ"
 	}
 
-	ts := time.Unix(int64(e.Timestamp), 0)
+	offsetNs, err := getClockOffset()
+	if err != nil {
+		panic(err)
+	}
+	ts := time.Unix(0, int64(e.Timestamp)+offsetNs)
 
 	hexData := dumpByteSlice(e.GetData(), "")
 

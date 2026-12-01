@@ -110,3 +110,12 @@ func benchmarkTLSDataSample(tb testing.TB) []byte {
 	}
 	return sample.Bytes()
 }
+
+func BenchmarkTLSDataEventStringHex(b *testing.B) {
+	event := Event{Timestamp: 182355647984254, DataLen: 103}
+	copy(event.Comm[:], "curl")
+	b.ReportAllocs()
+	for range b.N {
+		_ = event.StringHex()
+	}
+}

@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestEvent_DecodeFromBytes(t *testing.T) {
@@ -433,5 +435,26 @@ func TestPacketProcessABIAndClone(t *testing.T) {
 		if err := event.DecodeFromBytes(sample); err == nil {
 			t.Fatal("accepted unknown argv flag")
 		}
+	}
+}
+
+func TestEvent_StringHexMonotonicTimestamp(t *testing.T) {
+	before := time.Now().Add(-time.Second)
+	var mono unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+		t.Fatal(err)
+	}
+	event := &Event{Timestamp: uint64(mono.Nano())}
+	output := event.StringHex()
+	prefix, _, ok := strings.Cut(output, "]")
+	if !ok {
+		t.Fatalf("missing timestamp in %q", output)
+	}
+	stamp, err := time.ParseInLocation("2006-01-02 15:04:05.000", strings.TrimPrefix(prefix, "["), time.Local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stamp.Before(before) || stamp.After(time.Now()) {
+		t.Fatalf("monotonic timestamp rendered outside current wall time: %s", prefix)
 	}
 }
