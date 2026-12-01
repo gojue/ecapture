@@ -15,6 +15,8 @@
 package gotls
 
 import (
+	"bytes"
+	"debug/buildinfo"
 	"debug/elf"
 	"encoding/binary"
 	"testing"
@@ -91,4 +93,97 @@ func TestPclnUsesRelativeFunctionOffsets(t *testing.T) {
 			}
 		})
 	}
+}
+
+// External linkers can put native startup code before runtime.text while the
+// pclntab header remains unrelocated. Function entries are relative to Go text.
+func TestReadTableGoTextBase(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		prefix, header uint64
+		symbols        bool
+	}{
+		{"internal", 0, 0, true},
+		{"external unrelocated", 0x100, 0, true},
+		{"external relocated", 0x100, 0x401100, false},
+		{"stripped internal", 0, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := symbolTestELF(t, tt.prefix, tt.header, tt.symbols)
+			c := &Config{goElf: f, BuildInfo: &buildinfo.BuildInfo{GoVersion: "go1.26.0"}}
+			var err error
+			c.goSymTab, err = c.ReadTable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := f.Section(".text").Offset + tt.prefix + 0x20
+			got, err := c.findSymbolAddr("example.Target")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("entry offset = %#x, want %#x", got, want)
+			}
+
+		})
+	}
+}
+
+func symbolTestELF(t *testing.T, prefix, textStart uint64, symbols bool) *elf.File {
+	t.Helper()
+	// A one-function Go 1.20+ pclntab; _func follows its three-word functab.
+	pcln := make([]byte, 128)
+	binary.LittleEndian.PutUint32(pcln, go120PCLnTabMagic)
+	pcln[6], pcln[7] = 1, 8
+	for i, word := range []uint64{1, 0, textStart, 72, 88, 88, 88, 88} {
+		binary.LittleEndian.PutUint64(pcln[8+i*8:], word)
+	}
+	copy(pcln[72:], "example.Target\x00")
+	for i, word := range []uint32{0x20, 12, 0x21, 0x20} {
+		binary.LittleEndian.PutUint32(pcln[88+i*4:], word)
+	}
+	text := make([]byte, 0x200)
+	names := []byte("\x00.shstrtab\x00.text\x00.gopclntab\x00.symtab\x00.strtab\x00")
+	var image bytes.Buffer
+	image.Write(make([]byte, 64))
+	sections := []elf.Section64{{}}
+	add := func(name string, typ elf.SectionType, addr uint64, data []byte) {
+		sections = append(sections, elf.Section64{
+			Name: uint32(bytes.Index(names, []byte(name+"\x00"))), Type: uint32(typ),
+			Addr: addr, Off: uint64(image.Len()), Size: uint64(len(data)), Addralign: 1,
+		})
+		image.Write(data)
+	}
+	add(".shstrtab", elf.SHT_STRTAB, 0, names)
+	add(".text", elf.SHT_PROGBITS, 0x401000, text)
+	add(".gopclntab", elf.SHT_PROGBITS, 0, pcln)
+	var symtab bytes.Buffer
+	write := func(dst *bytes.Buffer, value any) {
+		if err := binary.Write(dst, binary.LittleEndian, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(&symtab, elf.Sym64{})
+	write(&symtab, elf.Sym64{Name: 1, Shndx: 2, Value: 0x401000 + prefix})
+	add(".symtab", elf.SHT_SYMTAB, 0, symtab.Bytes())
+	sections[4].Link, sections[4].Entsize = 5, 24
+	if !symbols {
+		sections[4].Type = uint32(elf.SHT_PROGBITS)
+	}
+	add(".strtab", elf.SHT_STRTAB, 0, []byte("\x00runtime.text\x00"))
+	header := elf.Header64{Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64),
+		Version: 1, Shoff: uint64(image.Len()), Ehsize: 64, Shentsize: 64,
+		Shnum: uint16(len(sections)), Shstrndx: 1}
+	copy(header.Ident[:], []byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS64), byte(elf.ELFDATA2LSB), 1})
+	for _, section := range sections {
+		write(&image, section)
+	}
+	var h bytes.Buffer
+	write(&h, header)
+	copy(image.Bytes(), h.Bytes())
+	f, err := elf.NewFile(bytes.NewReader(image.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
 }

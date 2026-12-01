@@ -127,6 +127,17 @@ func (c *Config) ReadTable() (*gosym.Table, error) {
 			addr = binary.LittleEndian.Uint64(tableData[8+2*ptrSize:])
 		}
 	}
+	// gosym requires runtime.text, which may follow native startup code in
+	// externally linked binaries. An unrelocated pclntab header cannot provide it.
+	if addr == 0 && pclnUsesRelativeFunctionOffsets(tableData) {
+		symbols, _ := c.goElf.Symbols()
+		for _, symbol := range symbols {
+			if symbol.Name == "runtime.text" {
+				addr = symbol.Value
+				break
+			}
+		}
+	}
 	c.goSymEntryMode = symbolEntryVirtualAddress
 	if addr == 0 && pclnUsesRelativeFunctionOffsets(tableData) {
 		c.goSymEntryMode = symbolEntryTextRelative
