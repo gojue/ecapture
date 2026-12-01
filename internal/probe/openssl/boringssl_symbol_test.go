@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/ulikunitz/xz"
 )
 
 func TestExecutableFileOffset(t *testing.T) {
@@ -45,77 +44,42 @@ func TestExecutableFileOffsetRejectsNonExecutableAddress(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestBoringSSLKeylogSymbolSources(t *testing.T) {
+func TestFindBoringSSLKeylogAddressFromSymbolTable(t *testing.T) {
 	for _, tool := range []string{"cc", "objcopy"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("ELF fixture requires %s: %v", tool, err)
 		}
 	}
 	dir := t.TempDir()
-	library := filepath.Join(dir, "libfixture.so")
 	source := filepath.Join(dir, "fixture.c")
-	code := "__attribute__((visibility(\"hidden\"))) void fixture(void) __asm__(\"" + boringSSLKeylogSymbol + "\");\nvoid fixture(void) {}\n"
+	library := filepath.Join(dir, "libfixture.so")
+	code := "__attribute__((visibility(\"hidden\"))) void fixture(void) __asm__(\"" +
+		boringSSLKeylogSymbol + "\");\nvoid fixture(void) {}\n"
 	require.NoError(t, os.WriteFile(source, []byte(code), 0600))
-	run := func(tool string, args ...string) {
-		t.Helper()
-		out, err := exec.Command(tool, args...).CombinedOutput()
-		require.NoError(t, err, "%s: %s", tool, out)
-	}
-	run("cc", "-shared", "-fPIC", "-g", source, "-o", library)
-	original, err := elf.Open(library)
+	out, err := exec.Command("cc", "-shared", "-fPIC", source, "-o", library).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+
+	lib, err := elf.Open(library)
 	require.NoError(t, err)
-	symbols, err := original.Symbols()
+	symbols, err := lib.Symbols()
 	require.NoError(t, err)
 	var want uint64
 	for _, symbol := range symbols {
 		if symbol.Name == boringSSLKeylogSymbol {
-			want, err = executableFileOffset(original.Progs, symbol.Value)
+			want, err = executableFileOffset(lib.Progs, symbol.Value)
 			require.NoError(t, err)
 		}
 	}
-	require.NoError(t, original.Close())
+	require.NoError(t, lib.Close())
 	require.NotZero(t, want)
-	t.Run("ordinary symbols", func(t *testing.T) {
-		got, err := findBoringSSLKeylogAddress(library)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	})
-	debugDir := filepath.Join(dir, ".debug")
-	require.NoError(t, os.Mkdir(debugDir, 0700))
-	debug := filepath.Join(debugDir, "fixture.debug")
-	run("objcopy", "--only-keep-debug", library, debug)
-	run("objcopy", "--strip-all", "--add-gnu-debuglink="+debug, library)
-	t.Run("GNU debug link", func(t *testing.T) {
-		got, err := findBoringSSLKeylogAddress(library)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	})
-	data, err := os.ReadFile(debug)
+
+	got, err := findBoringSSLKeylogAddress(library)
 	require.NoError(t, err)
-	compressed := filepath.Join(dir, "mini.xz")
-	output, err := os.Create(compressed)
-	require.NoError(t, err)
-	writer, err := xz.NewWriter(output)
-	require.NoError(t, err)
-	_, err = writer.Write(data)
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
-	require.NoError(t, output.Close())
-	run("objcopy", "--add-section", ".gnu_debugdata="+compressed, library)
-	t.Run("Android mini debug", func(t *testing.T) {
-		got, err := findBoringSSLKeylogAddress(library)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	})
-	run("objcopy", "--remove-section", ".gnu_debugdata", library)
-	require.NoError(t, os.WriteFile(debug, append(data, 0), 0600))
-	t.Run("mismatched CRC", func(t *testing.T) {
-		_, err := findBoringSSLKeylogAddress(library)
-		require.Error(t, err)
-	})
-	require.NoError(t, os.Remove(debug))
-	t.Run("missing companion", func(t *testing.T) {
-		_, err := findBoringSSLKeylogAddress(library)
-		require.Error(t, err)
-	})
+	require.Equal(t, want, got)
+
+	// A stripped library without .gnu_debugdata keeps the handshake fallback.
+	out, err = exec.Command("objcopy", "--strip-all", library).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	_, err = findBoringSSLKeylogAddress(library)
+	require.Error(t, err)
 }

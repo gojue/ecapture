@@ -116,8 +116,9 @@ func (c *Config) Validate() error {
 	if c.IsBoringSSL && (c.CaptureMode != handlers.ModeText || c.TextSource == handlers.TextSourcePcapng) {
 		address, err := findBoringSSLKeylogAddress(c.OpensslPath)
 		if err != nil {
-			// Libraries without usable debug symbols retain the existing
-			// SSL_do_handshake fallback for keylog and pcapng modes.
+			// Stripped libraries without Android's mini debug symbol table keep
+			// the existing SSL_do_handshake fallback instead of rejecting keylog
+			// and pcapng modes outright.
 			c.boringSSLKeylogErr = err.Error()
 		} else {
 			c.BoringSSLKeylogAddr = address
