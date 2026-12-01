@@ -113,12 +113,11 @@ func (c *Config) Validate() error {
 		return errors.NewConfigurationError("capture mode validation failed", err)
 	}
 
-	if c.IsAndroid && c.IsBoringSSL && (c.CaptureMode != handlers.ModeText || c.TextSource == handlers.TextSourcePcapng) {
+	if c.IsBoringSSL && (c.CaptureMode != handlers.ModeText || c.TextSource == handlers.TextSourcePcapng) {
 		address, err := findBoringSSLKeylogAddress(c.OpensslPath)
 		if err != nil {
-			// Some OEM builds may omit Android's mini debug symbol table. Keep the
-			// existing SSL_do_handshake fallback available instead of rejecting
-			// keylog and pcapng modes outright.
+			// Libraries without usable debug symbols retain the existing
+			// SSL_do_handshake fallback for keylog and pcapng modes.
 			c.boringSSLKeylogErr = err.Error()
 		} else {
 			c.BoringSSLKeylogAddr = address
