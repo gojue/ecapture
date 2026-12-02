@@ -91,3 +91,17 @@ func TestBoringSSLTrafficSecretOffsets(t *testing.T) {
 		t.Fatal("expected at least one Android 16+ header (a_16/a_17) with SSL3_STATE traffic-secret offsets")
 	}
 }
+
+func TestBoringSSLEndpointRoleOffsets(t *testing.T) {
+	// SSL_is_server on these Android versions reads bit zero at 0xa4. Without
+	// this define the fallback assumes a server and swaps a client's labels.
+	for _, version := range []string{"14", "15", "16", "17"} {
+		t.Run(version, func(t *testing.T) {
+			path := "../../kern/boringssl_a_" + version + "_kern.c"
+			defines := parseDefines(t, path)
+			if got, ok := defines["BSSL__SSL_ST_SERVER"]; !ok || got != 0xa4 {
+				t.Errorf("%s: endpoint-role offset = %#x (present %t), want 0xa4", path, got, ok)
+			}
+		})
+	}
+}

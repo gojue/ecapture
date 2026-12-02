@@ -52,6 +52,9 @@
 // bssl::SSL3_STATE->established_session
 #define BSSL__SSL3_STATE_ESTABLISHED_SESSION 0x1d0
 
+// ssl_st->server (bool:1) byte — mask 0x1; 1=server endpoint, 0=client
+#define BSSL__SSL_ST_SERVER 0xa4
+
 // bssl::SSL_HANDSHAKE->new_session
 #define BSSL__SSL_HANDSHAKE_NEW_SESSION 0x5f0
 
