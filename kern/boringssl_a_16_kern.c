@@ -50,18 +50,8 @@
 // bssl::SSL3_STATE->client_random
 #define BSSL__SSL3_STATE_CLIENT_RANDOM 0x30
 
-// bssl::SSL3_STATE->server_traffic_secret_0 (TLS 1.3, InplaceVector layout)
-#define BSSL__SSL3_STATE_SERVER_TRAFFIC_SECRET_0 0x120
-
-// bssl::SSL3_STATE->client_traffic_secret_0 (TLS 1.3, InplaceVector layout)
-#define BSSL__SSL3_STATE_CLIENT_TRAFFIC_SECRET_0 0x151
-
 // bssl::SSL3_STATE->exporter_secret
 #define BSSL__SSL3_STATE_EXPORTER_SECRET 0x182
-
-// bssl::SSL3_STATE traffic secret lengths (size_ byte at end of each InplaceVector)
-#define BSSL__SSL3_STATE_SERVER_TRAFFIC_SECRET_0_LEN 0x150
-#define BSSL__SSL3_STATE_CLIENT_TRAFFIC_SECRET_0_LEN 0x181
 
 // bssl::SSL3_STATE->established_session
 #define BSSL__SSL3_STATE_ESTABLISHED_SESSION 0x1d0
@@ -71,6 +61,20 @@
 // boringssl_masterkey.h to read the TLS version before the 1.2/1.3 branch.
 // bssl::SSL3_STATE->version
 #define BSSL__SSL3_STATE_VERSION 0xd0
+
+// bssl::SSL3_STATE->write_traffic_secret (labelled SERVER_TRAFFIC_SECRET_0)
+#define BSSL__SSL3_STATE_SERVER_TRAFFIC_SECRET_0 0x120
+
+// bssl::SSL3_STATE->read_traffic_secret (labelled CLIENT_TRAFFIC_SECRET_0)
+#define BSSL__SSL3_STATE_CLIENT_TRAFFIC_SECRET_0 0x151
+
+// InplaceVector size_ bytes (== next vector offset - 1)
+#define BSSL__SSL3_STATE_SERVER_TRAFFIC_SECRET_0_LEN 0x150
+
+#define BSSL__SSL3_STATE_CLIENT_TRAFFIC_SECRET_0_LEN 0x181
+
+// ssl_st->server (bool:1) byte — mask 0x1; 1=server endpoint, 0=client
+#define BSSL__SSL_ST_SERVER 0xa4
 
 // bssl::SSL_HANDSHAKE->new_session
 #define BSSL__SSL_HANDSHAKE_NEW_SESSION 0x5f0

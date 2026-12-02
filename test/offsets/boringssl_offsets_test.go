@@ -93,9 +93,9 @@ func TestBoringSSLTrafficSecretOffsets(t *testing.T) {
 }
 
 func TestBoringSSLEndpointRoleOffsets(t *testing.T) {
-	// SSL_is_server on the Android 14 library reads bit zero at 0xa4. Without
+	// SSL_is_server on these Android versions reads bit zero at 0xa4. Without
 	// this define the fallback assumes a server and swaps a client's labels.
-	for _, version := range []string{"14", "17"} {
+	for _, version := range []string{"14", "15", "16", "17"} {
 		t.Run(version, func(t *testing.T) {
 			path := "../../kern/boringssl_a_" + version + "_kern.c"
 			defines := parseDefines(t, path)
