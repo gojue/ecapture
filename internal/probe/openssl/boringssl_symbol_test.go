@@ -16,6 +16,9 @@ package openssl
 
 import (
 	"debug/elf"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -38,5 +41,45 @@ func TestExecutableFileOffsetRejectsNonExecutableAddress(t *testing.T) {
 	}
 
 	_, err := executableFileOffset(programs, 0x2020)
+	require.Error(t, err)
+}
+
+func TestFindBoringSSLKeylogAddressFromSymbolTable(t *testing.T) {
+	for _, tool := range []string{"cc", "objcopy"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("ELF fixture requires %s: %v", tool, err)
+		}
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "fixture.c")
+	library := filepath.Join(dir, "libfixture.so")
+	code := "__attribute__((visibility(\"hidden\"))) void fixture(void) __asm__(\"" +
+		boringSSLKeylogSymbol + "\");\nvoid fixture(void) {}\n"
+	require.NoError(t, os.WriteFile(source, []byte(code), 0600))
+	out, err := exec.Command("cc", "-shared", "-fPIC", source, "-o", library).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+
+	lib, err := elf.Open(library)
+	require.NoError(t, err)
+	symbols, err := lib.Symbols()
+	require.NoError(t, err)
+	var want uint64
+	for _, symbol := range symbols {
+		if symbol.Name == boringSSLKeylogSymbol {
+			want, err = executableFileOffset(lib.Progs, symbol.Value)
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, lib.Close())
+	require.NotZero(t, want)
+
+	got, err := findBoringSSLKeylogAddress(library)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	// A stripped library without .gnu_debugdata keeps the handshake fallback.
+	out, err = exec.Command("objcopy", "--strip-all", library).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	_, err = findBoringSSLKeylogAddress(library)
 	require.Error(t, err)
 }

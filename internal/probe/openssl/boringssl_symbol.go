@@ -29,8 +29,9 @@ const (
 )
 
 // findBoringSSLKeylogAddress resolves BoringSSL's internal ssl_log_secret
-// function from Android's XZ-compressed .gnu_debugdata symbol table. The
-// returned value is a file offset suitable for UprobeOptions.Address.
+// function from the ELF symbol table or Android's XZ-compressed .gnu_debugdata
+// symbol table. The returned value is a file offset suitable for
+// UprobeOptions.Address.
 func findBoringSSLKeylogAddress(path string) (uint64, error) {
 	lib, err := elf.Open(path)
 	if err != nil {
@@ -40,9 +41,16 @@ func findBoringSSLKeylogAddress(path string) (uint64, error) {
 		_ = lib.Close()
 	}()
 
+	// Unstripped Linux builds keep the symbol in the ordinary symbol table.
+	if symbols, err := lib.Symbols(); err == nil {
+		if offset, err := boringSSLKeylogOffset(lib.Progs, symbols); err == nil {
+			return offset, nil
+		}
+	}
+
 	section := lib.Section(".gnu_debugdata")
 	if section == nil {
-		return 0, fmt.Errorf("BoringSSL ELF has no .gnu_debugdata section")
+		return 0, fmt.Errorf("BoringSSL ELF has no %s symbol and no .gnu_debugdata section", boringSSLKeylogSymbol)
 	}
 	compressed, err := section.Data()
 	if err != nil {
@@ -73,11 +81,15 @@ func findBoringSSLKeylogAddress(path string) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("read .gnu_debugdata symbols: %w", err)
 	}
+	return boringSSLKeylogOffset(lib.Progs, symbols)
+}
+
+func boringSSLKeylogOffset(programs []*elf.Prog, symbols []elf.Symbol) (uint64, error) {
 	for _, symbol := range symbols {
 		if symbol.Name != boringSSLKeylogSymbol || elf.ST_TYPE(symbol.Info) != elf.STT_FUNC {
 			continue
 		}
-		return executableFileOffset(lib.Progs, symbol.Value)
+		return executableFileOffset(programs, symbol.Value)
 	}
 
 	return 0, fmt.Errorf("BoringSSL keylog symbol %q not found", boringSSLKeylogSymbol)
