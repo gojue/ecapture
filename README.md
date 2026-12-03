@@ -36,6 +36,22 @@
 > Capturing data requires root privileges or specific [Linux capabilities](docs/minimum-privileges.md).
 > Does not support Windows or macOS.
 
+> [!NOTE]
+> **This is a fork** of [gojue/ecapture](https://github.com/gojue/ecapture) `v2.12.0` (branch `gotls/v2.12.0`). It is the capture engine bundled in [traffic-capture](https://github.com/sumanthkumarc/traffic-capture) (`tcap`). Compared with upstream it adds:
+> 1. **`gotls` destination filters**: `--dst ip:port` and `--dst-host host[:port]` (re-resolved every `--dst-resolve-interval`) applied in the kernel, plus `--write-only` and variable-size perf events.
+> 2. **`gotls` event preamble fields** for lossless reassembly by a consumer: `TS:` (kernel timestamp of the write), `Last:` (event ends its write), `Seg:` (chunk index within the write), `Prev:` (timestamp of the connection's previous write).
+> 3. **Perf readers are drained** on stop or cancel instead of discarding the events they still hold.
+> 4. **A new `ecapture tcp` module** (plaintext, any language): hooks `tcp_sendmsg`/`tcp_recvmsg`, filtered in the kernel by cgroup and by destination (`--dst-host host:port`, `--dst`) or local port (`--local-port`); `--direction send|recv|both`; `--hook auto|kprobe|fexit` attaches fentry/fexit trampolines where the kernel supports them and falls back to kprobe/kretprobe with a warning about the host-wide kretprobe return-slot limit. Same event preamble as `gotls`. The destination-filter code shared by both modules lives in `internal/probe/dstfilter`.
+>
+> The OpenSSL, GnuTLS, NSPR, Bash and MySQL modules are unchanged and untested in this fork; the upstream minimums above apply to them.
+>
+> **Kernel requirements for the two modules `tcap` uses.** The bundled bytecode is CO-RE only (`make build_core`).
+> - **TLS (`gotls`):** upstream's floors are x86_64 >= 4.18 and aarch64 >= 5.5, but the `--cgroup_path`, `--dst` and `--dst-host` filters need **>= 5.2** (`.rodata` globals); below that the module logs that the filters are ignored and captures every Go TLS process on the node. Treat >= 5.2 (x86_64) / >= 5.5 (aarch64) with kernel BTF as the practical floor. Kernels without BTF are untested.
+> - **Plain (`tcp`), kprobe route:** **>= 5.5 with kernel BTF** (`/sys/kernel/btf/vmlinux`); the module refuses to start without BTF.
+> - **Plain (`tcp`), fexit route** (chosen by `--hook auto` when available): also BPF trampolines for the architecture (x86_64 >= 5.5, aarch64 >= 6.0), the `bpf_get_func_arg`/`bpf_get_func_ret` helpers (>= 5.17) and `CAP_PERFMON`. In practice **x86_64 >= 5.17, aarch64 >= 6.0**. Otherwise it falls back to the kprobe route and warns.
+>
+> **Tested (December 2026):** Amazon Linux 2023 kernel 6.12 x86_64 and a 7.2 aarch64 VM. `gotls`: outbound HTTP/2, HTTP/1.1 and gRPC (snappy-compressed, basic auth, and a front door whose `:authority` differs from the connect host). `tcp`: inbound h2c gRPC and HTTP/1.1 through the sidecar, outbound through the Istio redirect, fexit route on both architectures, kprobe route forced on 7.2. Captured request counts matched the APM metrics for the same window to within about 1 %. Tested capturing traffic for a Go app with envoy side car and iptables redirect rules. 
+
 ----
 
 <!-- MarkdownTOC autolink="true" -->

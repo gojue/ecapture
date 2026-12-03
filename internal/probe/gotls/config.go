@@ -27,10 +27,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/gojue/ecapture/v2/internal/config"
 	"github.com/gojue/ecapture/v2/internal/output/writers"
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
+	"github.com/gojue/ecapture/v2/internal/probe/dstfilter"
 	"github.com/gojue/ecapture/v2/pkg/proc"
 )
 
@@ -94,6 +96,23 @@ type Config struct {
 	// IsPieBuildMode indicates whether the Go binary is built in PIE mode (position-independent executable)
 	IsPieBuildMode bool `json:"is_pie_build_mode"`
 
+	// DstFilters restricts hook-mode capture to these remote "ip:port" destinations,
+	// enforced in the eBPF program before any payload is copied. Empty disables it.
+	DstFilters []string `json:"dst_filters"`
+
+	// WriteOnly skips the crypto/tls Read probes, capturing only outgoing plaintext.
+	WriteOnly bool `json:"write_only"`
+
+	// DstHosts restricts hook-mode capture to these remote "name:port" destinations,
+	// like DstFilters but resolved via DNS at start and re-resolved every
+	// DstResolveInterval (IPs are only ever added to the eBPF filter, never removed,
+	// since a stale extra IP is harmless but a dropped one can silently stop capture).
+	DstHosts []string `json:"dst_hosts"`
+
+	// DstResolveInterval is how often DstHosts are re-resolved. 0 means resolve once
+	// at start and never again.
+	DstResolveInterval time.Duration `json:"dst_resolve_interval"`
+
 	goSymTab       *gosym.Table
 	goSymEntryMode symbolEntryMode
 	goElfArch      string    //
@@ -115,6 +134,12 @@ func (c *Config) Validate() error {
 	// Validate BaseConfig first
 	if err := c.BaseConfig.Validate(); err != nil {
 		return fmt.Errorf("base config validation failed: %w", err)
+	}
+
+	for _, h := range c.DstHosts {
+		if _, _, err := dstfilter.ParseHost(h); err != nil {
+			return err
+		}
 	}
 
 	// Preserve parsed ELF state across repeated validation. Runtime validation is

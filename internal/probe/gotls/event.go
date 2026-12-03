@@ -40,7 +40,9 @@ const (
 //	u32 tid;             // offset 12, size 4
 //	s32 data_len;        // offset 16, size 4
 //	u8  event_type;      // offset 20, size 1
-//	u8  pad[3];          // offset 21, size 3 (alignment padding)
+//	u8  last_seg;        // offset 21, size 1 (1: this event ends its hooked write)
+//	u8  seg_idx;         // offset 22, size 1 (segment index within its hooked write)
+//	u8  pad;             // offset 23, size 1 (alignment padding)
 //	u32 fd;              // offset 24, size 4
 //	u8  src_ip[16];      // offset 28, size 16
 //	u16 src_port;        // offset 44, size 2
@@ -50,7 +52,9 @@ const (
 //	u8  ip_version;      // offset 66, size 1 (4=IPv4, 6=IPv6)
 //	u8  pad3;            // offset 67, size 1 (alignment padding)
 //	char comm[16];       // offset 68, size 16
-//	char data[...];      // offset 84, variable
+//	u32 pad4;            // offset 84, size 4 (alignment padding)
+//	u64 prev_ts;         // offset 88, size 8 (TS of the previous hooked write on this connection)
+//	char data[...];      // offset 96, variable
 type GoTLSDataEvent struct {
 	Timestamp uint64 `json:"timestamp"`
 	// BpfMonoNs is bpf_ktime_get_ns from the wire (same as Timestamp until zero fallback replaces display time).
@@ -59,7 +63,9 @@ type GoTLSDataEvent struct {
 	Tid       uint32 `json:"tid"`
 	DataLen   int32  `json:"dataLen"`
 	EventType uint8  `json:"eventType"` // 0=WRITE, 1=READ
-	pad       [3]byte
+	LastSeg   uint8  `json:"lastSeg"`   // 1: this event's data ends its hooked write
+	SegIdx    uint8  `json:"segIdx"`    // index of this event's segment within its hooked write
+	pad       [1]byte
 	Fd        uint32   `json:"fd"`
 	SrcIP     [16]byte `json:"srcIP"`
 	SrcPort   uint16   `json:"srcPort"`
@@ -69,8 +75,10 @@ type GoTLSDataEvent struct {
 	IPVersion uint8    `json:"ipVersion"` // 4=IPv4, 6=IPv6
 	pad3      uint8
 	Comm      [16]byte `json:"comm"`
-	Data      []byte   `json:"data"`
-	Tuple     string   `json:"tuple"`
+	pad4      [4]byte
+	PrevTS    uint64 `json:"prevTs"` // TS of the previous hooked write on this connection (writes; 0 if unknown)
+	Data      []byte `json:"data"`
+	Tuple     string `json:"tuple"`
 }
 
 // DecodeFromBytes deserializes the event from raw eBPF data.
@@ -93,6 +101,12 @@ func (e *GoTLSDataEvent) DecodeFromBytes(data []byte) error {
 	}
 	if err := binary.Read(buf, binary.LittleEndian, &e.EventType); err != nil {
 		return errors.NewEventDecodeError("gotls.EventType", err)
+	}
+	if err := binary.Read(buf, binary.LittleEndian, &e.LastSeg); err != nil {
+		return errors.NewEventDecodeError("gotls.LastSeg", err)
+	}
+	if err := binary.Read(buf, binary.LittleEndian, &e.SegIdx); err != nil {
+		return errors.NewEventDecodeError("gotls.SegIdx", err)
 	}
 	if err := binary.Read(buf, binary.LittleEndian, &e.pad); err != nil {
 		return errors.NewEventDecodeError("gotls.pad", err)
@@ -123,6 +137,12 @@ func (e *GoTLSDataEvent) DecodeFromBytes(data []byte) error {
 	}
 	if err := binary.Read(buf, binary.LittleEndian, &e.Comm); err != nil {
 		return errors.NewEventDecodeError("gotls.Comm", err)
+	}
+	if err := binary.Read(buf, binary.LittleEndian, &e.pad4); err != nil {
+		return errors.NewEventDecodeError("gotls.pad4", err)
+	}
+	if err := binary.Read(buf, binary.LittleEndian, &e.PrevTS); err != nil {
+		return errors.NewEventDecodeError("gotls.PrevTS", err)
 	}
 
 	if e.DataLen > 0 {
@@ -303,6 +323,18 @@ func ipToString(ip []byte, version uint8) string {
 }
 
 // String returns a human-readable representation of the event.
+//
+// TS is the event's bpf_ktime_get_ns() (BpfMonoNs). Every chunk of one hooked write
+// carries the same TS, and successive writes on one connection have strictly
+// increasing TS, so a consumer can detect events dispatched out of order (which
+// --perf-reorder cannot always prevent when the reader falls behind) and chunks of one
+// write that did not arrive back to back. Seg numbers a write's chunks from 0. Last is 1
+// on the chunk that ends its hooked
+// write (0 when more chunks of it follow), so a write whose length is an exact multiple
+// of the chunk size can be told apart from one whose next chunk is still to come. Prev
+// is the TS of the previous hooked write on the same connection (writes are serialized
+// per connection), so a consumer can tell a write's direct successor from a later write
+// dispatched before it.
 func (e *GoTLSDataEvent) String() string {
 	direction := "WRITE"
 	if e.IsRead() {
@@ -310,11 +342,11 @@ func (e *GoTLSDataEvent) String() string {
 	}
 	tuple := e.GetTuple()
 	if tuple == "" {
-		return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Type:%s, Len:%d\nData:\n%s",
-			e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, direction, e.DataLen, string(e.GetData()))
+		return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Type:%s, Last:%d, Seg:%d, Prev:%d, TS:%d, Len:%d\nData:\n%s",
+			e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, direction, e.LastSeg, e.SegIdx, e.PrevTS, e.BpfMonoNs, e.DataLen, string(e.GetData()))
 	}
-	return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Tuple:%s, Type:%s, Len:%d\nData:\n%s",
-		e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, tuple, direction, e.DataLen, string(e.GetData()))
+	return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Tuple:%s, Type:%s, Last:%d, Seg:%d, Prev:%d, TS:%d, Len:%d\nData:\n%s",
+		e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, tuple, direction, e.LastSeg, e.SegIdx, e.PrevTS, e.BpfMonoNs, e.DataLen, string(e.GetData()))
 }
 
 // StringHex returns a hexadecimal representation of the event.
@@ -325,11 +357,11 @@ func (e *GoTLSDataEvent) StringHex() string {
 	}
 	tuple := e.GetTuple()
 	if tuple == "" {
-		return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Type:%s, Len:%d\nData(hex):\n%x",
-			e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, direction, e.DataLen, e.GetData())
+		return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Type:%s, Last:%d, Seg:%d, Prev:%d, TS:%d, Len:%d\nData(hex):\n%x",
+			e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, direction, e.LastSeg, e.SegIdx, e.PrevTS, e.BpfMonoNs, e.DataLen, e.GetData())
 	}
-	return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Tuple:%s, Type:%s, Len:%d\nData(hex):\n%x",
-		e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, tuple, direction, e.DataLen, e.GetData())
+	return fmt.Sprintf("PID:%d, TID:%d, Comm:%s, FD:%d, Tuple:%s, Type:%s, Last:%d, Seg:%d, Prev:%d, TS:%d, Len:%d\nData(hex):\n%x",
+		e.Pid, e.Tid, commToString(e.Comm[:]), e.Fd, tuple, direction, e.LastSeg, e.SegIdx, e.PrevTS, e.BpfMonoNs, e.DataLen, e.GetData())
 }
 
 // Clone creates a new empty instance of the event.

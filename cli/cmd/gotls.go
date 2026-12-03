@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -50,6 +51,10 @@ func init() {
 	gotlsCmd.PersistentFlags().StringVarP(&gotlsConfig.KeylogFile, "keylogfile", "k", "", tlsKeylogFileHelp)
 	gotlsCmd.PersistentFlags().StringVarP(&gotlsConfig.Ifname, "ifname", "i", "", tlsIfnameHelp)
 	gotlsCmd.PersistentFlags().StringVar(&globalConf.CGroupPath, "cgroup_path", "", tlsCgroupHelp)
+	gotlsCmd.PersistentFlags().StringSliceVar(&gotlsConfig.DstFilters, "dst", nil, "Capture only connections to this remote ip:port (repeatable; text mode with --text-source hook)")
+	gotlsCmd.PersistentFlags().BoolVar(&gotlsConfig.WriteOnly, "write-only", false, "Capture only outgoing plaintext (skip crypto/tls Read probes; --text-source hook)")
+	gotlsCmd.PersistentFlags().StringSliceVar(&gotlsConfig.DstHosts, "dst-host", nil, "Capture only connections to this remote name:port, re-resolved periodically since its IPs may change (repeatable; text mode with --text-source hook)")
+	gotlsCmd.PersistentFlags().DurationVar(&gotlsConfig.DstResolveInterval, "dst-resolve-interval", 60*time.Second, "Re-resolve --dst-host at this interval (0 = resolve once at start)")
 	rootCmd.AddCommand(gotlsCmd)
 }
 

@@ -22,6 +22,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/perf"
@@ -253,6 +254,7 @@ func (p *BaseProbe) Close() error {
 }
 
 func (p *BaseProbe) close() error {
+	p.drainReaders()
 	if p.cancel != nil {
 		p.cancel(context.Canceled)
 	}
@@ -291,6 +293,35 @@ func (p *BaseProbe) close() error {
 		p.logger.Info().Msg("Probe closed")
 	}
 	return stderrors.Join(closeErrors...)
+}
+
+// readerDrainTimeout bounds how long Close waits for the read loops to drain.
+var readerDrainTimeout = 2 * time.Second
+
+// drainReaders lets every read loop dispatch the records its reader already holds
+// before Close cancels the loops and closes the readers (which discards whatever the
+// rings still hold unread: the last moments of traffic before every stop). Flush makes
+// a perf.Reader return its pending records and then ErrFlushed, on which the loops
+// return; bounded by readerDrainTimeout.
+func (p *BaseProbe) drainReaders() {
+	flushed := false
+	for _, r := range p.readers {
+		if f, ok := r.(interface{ Flush() error }); ok && f.Flush() == nil {
+			flushed = true
+		}
+	}
+	if !flushed {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		p.readerLoopsW.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(readerDrainTimeout):
+	}
 }
 
 // Name returns the probe's identifier.
@@ -418,19 +449,34 @@ func (p *BaseProbe) TrackReader(c io.Closer) {
 	p.readers = append(p.readers, c)
 }
 
+// perfRecordReader is the part of *perf.Reader the read loops use.
+type perfRecordReader interface {
+	Read() (perf.Record, error)
+	SetDeadline(time.Time)
+}
+
 // perfEventLoop reads events from a perf buffer.
-func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.EventDecoder) {
+func (p *BaseProbe) perfEventLoop(rd perfRecordReader, em *ebpf.Map, decoder domain.EventDecoder) {
+	draining := false
 	for {
-		select {
-		case <-p.ctx.Done():
-			p.logger.Debug().Msg("Perf event reader stopping")
-			return
-		default:
+		if !draining {
+			select {
+			case <-p.ctx.Done():
+				// Stopping (the CLI cancels before it calls Close): read what the
+				// reader already holds, then return, instead of leaving it unread.
+				p.logger.Debug().Msg("Perf event reader stopping")
+				draining = true
+				rd.SetDeadline(time.Now())
+			default:
+			}
 		}
 
 		record, err := rd.Read()
 		if err != nil {
-			if stderrors.Is(err, perf.ErrClosed) {
+			// ErrFlushed: Close's drain (drainReaders) -- every pending record has
+			// been read; ErrDeadlineExceeded while draining: likewise.
+			if stderrors.Is(err, perf.ErrClosed) || stderrors.Is(err, perf.ErrFlushed) ||
+				(draining && stderrors.Is(err, os.ErrDeadlineExceeded)) {
 				return
 			}
 			p.logger.Warn().Err(err).Msg("Error reading from perf buffer")
@@ -484,7 +530,7 @@ func (p *BaseProbe) preprocessEvent(decoder domain.EventDecoder, event domain.Ev
 	return false
 }
 
-func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder domain.EventDecoder, lagNs uint64) {
+func (p *BaseProbe) perfEventLoopOrdered(rd perfRecordReader, em *ebpf.Map, decoder domain.EventDecoder, lagNs uint64) {
 	reorder := newPerfLagReorder(lagNs)
 	defer func() {
 		for _, ev := range reorder.flushAll() {
@@ -497,17 +543,26 @@ func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder 
 		}
 	}()
 
+	draining := false
 	for {
-		select {
-		case <-p.ctx.Done():
-			p.logger.Debug().Msg("Perf event reader stopping")
-			return
-		default:
+		if !draining {
+			select {
+			case <-p.ctx.Done():
+				// Stopping (the CLI cancels before it calls Close): read what the
+				// reader already holds, then return, instead of leaving it unread.
+				p.logger.Debug().Msg("Perf event reader stopping")
+				draining = true
+				rd.SetDeadline(time.Now())
+			default:
+			}
 		}
 
 		record, err := rd.Read()
 		if err != nil {
-			if stderrors.Is(err, perf.ErrClosed) {
+			// ErrFlushed: Close's drain (drainReaders) -- every pending record has
+			// been read; ErrDeadlineExceeded while draining: likewise.
+			if stderrors.Is(err, perf.ErrClosed) || stderrors.Is(err, perf.ErrFlushed) ||
+				(draining && stderrors.Is(err, os.ErrDeadlineExceeded)) {
 				return
 			}
 			p.logger.Warn().Err(err).Msg("Error reading from perf buffer")
@@ -589,7 +644,7 @@ func (p *BaseProbe) ringbufEventLoop(rd *ringbuf.Reader, em *ebpf.Map, decoder d
 
 		record, err := rd.Read()
 		if err != nil {
-			if stderrors.Is(err, ringbuf.ErrClosed) {
+			if stderrors.Is(err, ringbuf.ErrClosed) || stderrors.Is(err, ringbuf.ErrFlushed) {
 				return
 			}
 			p.logger.Warn().Err(err).Msg("Error reading from ringbuf")

@@ -43,7 +43,7 @@ func buildEventBytes(t *testing.T,
 	write(tid)       // offset 12, u32
 	write(dataLen)   // offset 16, s32
 	write(eventType) // offset 20, u8
-	write([3]byte{}) // offset 21, pad[3]
+	write([3]byte{}) // offset 21, last_seg (0) + seg_idx (0) + pad
 	write(fd)        // offset 24, u32
 	write(srcIP)     // offset 28, u8[16]
 	write(srcPort)   // offset 44, u16
@@ -53,8 +53,10 @@ func buildEventBytes(t *testing.T,
 	write(ipVersion) // offset 66, u8
 	write(uint8(0))  // offset 67, pad3
 	write(comm)      // offset 68, char[16]
+	write([4]byte{}) // offset 84, pad4
+	write(uint64(0)) // offset 88, prev_ts
 	if len(payload) > 0 {
-		buf.Write(payload) // offset 84, variable data
+		buf.Write(payload) // offset 96, variable data
 	}
 	return buf.Bytes()
 }
@@ -716,5 +718,57 @@ func TestPacketProcessABIAndClone(t *testing.T) {
 		if err := event.DecodeFromBytes(sample); err == nil {
 			t.Fatal("accepted unknown argv flag")
 		}
+	}
+}
+
+func TestGoTLSDataEvent_String_IncludesBpfMonoTS(t *testing.T) {
+	e := &GoTLSDataEvent{
+		BpfMonoNs: 390134327075203,
+		Pid:       1234,
+		DataLen:   5,
+		SrcIP:     ipv4Bytes(1, 2, 3, 4),
+		DstIP:     ipv4Bytes(5, 6, 7, 8),
+		IPVersion: 4,
+		Data:      []byte("hello"),
+	}
+	for name, s := range map[string]string{"String": e.String(), "StringHex": e.StringHex()} {
+		if !strings.Contains(s, "TS:390134327075203, Len:5\n") {
+			t.Errorf("%s() missing TS before Len, got: %s", name, s)
+		}
+	}
+	e.IPVersion = 0 // no tuple
+	e.Tuple = ""
+	if s := e.String(); !strings.Contains(s, "TS:390134327075203, Len:5\n") {
+		t.Errorf("String() without tuple missing TS before Len, got: %s", s)
+	}
+}
+
+func TestGoTLSDataEvent_LastSeg(t *testing.T) {
+	payload := []byte("hello")
+	raw := buildEventBytes(t,
+		1000000, 42, 99, int32(len(payload)), 0,
+		7, ipv4Bytes(1, 2, 3, 4), 12345, ipv4Bytes(5, 6, 7, 8), 443, 4,
+		commBytes("c"), payload,
+	)
+	raw[21] = 1                                      // last_seg: this event ends its hooked write
+	raw[22] = 3                                      // seg_idx
+	binary.LittleEndian.PutUint64(raw[88:96], 12345) // prev_ts
+	var e GoTLSDataEvent
+	if err := e.DecodeFromBytes(raw); err != nil {
+		t.Fatalf("DecodeFromBytes error: %v", err)
+	}
+	if e.LastSeg != 1 || e.SegIdx != 3 || e.Fd != 7 || e.PrevTS != 12345 || string(e.Data) != "hello" {
+		t.Fatalf("LastSeg = %d, SegIdx = %d, Fd = %d, PrevTS = %d, Data = %q; want 1, 3, 7, 12345, hello", e.LastSeg, e.SegIdx, e.Fd, e.PrevTS, e.Data)
+	}
+	e.BpfMonoNs = 5
+	for name, s := range map[string]string{"String": e.String(), "StringHex": e.StringHex()} {
+		if !strings.Contains(s, ", Last:1, Seg:3, Prev:12345, TS:5, Len:5\n") {
+			t.Errorf("%s() missing Last and Prev before TS, got: %s", name, s)
+		}
+	}
+	e.LastSeg = 0
+	e.IPVersion = 0 // no tuple
+	if s := e.String(); !strings.Contains(s, ", Last:0, Seg:3, Prev:12345, TS:5, Len:5\n") {
+		t.Errorf("String() without tuple missing Last:0/Prev, got: %s", s)
 	}
 }

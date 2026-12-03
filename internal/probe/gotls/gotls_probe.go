@@ -42,6 +42,7 @@ import (
 	"github.com/gojue/ecapture/v2/internal/errors"
 	"github.com/gojue/ecapture/v2/internal/probe/base"
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
+	"github.com/gojue/ecapture/v2/internal/probe/dstfilter"
 	"github.com/gojue/ecapture/v2/pkg/util/kernel"
 )
 
@@ -67,6 +68,11 @@ type Probe struct {
 	PcapFilter string
 	ifName     string
 	ifIdex     int
+
+	// dst loads --dst/--dst-host into the gotls_dst_filter map and runs the periodic
+	// --dst-host re-resolve (started from Start, after bpfManager.Start succeeds),
+	// stopped on Close. Created in Initialize, once the probe logger exists.
+	dst *dstfilter.Filter
 }
 
 // NewProbe creates a new GoTLS probe
@@ -91,6 +97,7 @@ func (p *Probe) Initialize(ctx context.Context, cfg domain.Configuration) error 
 		return errors.NewConfigurationError("invalid config type for gotls probe", nil)
 	}
 	p.config = gotlsConfig
+	p.dst = dstfilter.New(*p.Logger().Logger)
 
 	perfReorder, perfReorderLagNs := gotlsConfig.GetPerfReorder()
 	if handlers.IsPcapngText(gotlsConfig.CaptureMode, gotlsConfig.TextSource) || handlers.IsModePcapng(gotlsConfig.CaptureMode) {
@@ -138,9 +145,43 @@ func (p *Probe) Start(ctx context.Context) error {
 		return errors.NewEBPFLoadError("gotls manager init", err)
 	}
 
+	// Populate the dst filter map (static --dst entries, plus a first DNS resolution
+	// of any --dst-host names) now: the map exists once InitWithOptions has run, but
+	// the probes are not attached yet. dst_filter_enabled is a compile-time constant
+	// baked in by getManagerOptions above, so if we attached first (as a prior version
+	// of this code did) and only populated the map afterwards, every write arriving
+	// during that window -- including up to dstfilter.ResolveTimeout per --dst-host name --
+	// would be silently dropped by the in-kernel filter against an still-empty map.
+	// dstMap/hostPorts/dstKnown stay nil if filtering is not configured, or is
+	// unsupported (no global variables on this kernel).
+	var (
+		dstMap    *ebpf.Map
+		hostPorts map[string]uint16
+		dstKnown  map[dstfilter.Key]bool
+	)
+	if (len(p.config.DstFilters) > 0 || len(p.config.DstHosts) > 0) && p.config.EnableGlobalVar() {
+		m, found, err := p.bpfManager.GetMap("gotls_dst_filter")
+		if err != nil || !found {
+			return errors.NewEBPFLoadError("gotls_dst_filter map", fmt.Errorf("found=%v: %w", found, err))
+		}
+		dstMap = m
+		hostPorts, dstKnown, err = p.dst.Populate(p.Context(), dstMap, p.config.DstFilters, p.config.DstHosts)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Start eBPF manager
 	if err := p.bpfManager.Start(); err != nil {
 		return errors.NewEBPFAttachError("gotls manager start", err)
+	}
+
+	// Only now, with probes attached and the map already filled, start the periodic
+	// --dst-host re-resolve goroutine. Starting it any earlier risks doing resolve/Put
+	// work for a probe that never ends up attached; starting it only after a successful
+	// Start means a failed Start before this point never needs to leak-check it.
+	if len(hostPorts) > 0 && p.config.DstResolveInterval > 0 {
+		p.dst.StartResolveLoop(dstMap, hostPorts, dstKnown, p.config.DstResolveInterval)
 	}
 
 	// Retrieve eBPF maps and associate with decoders (configured in setupManager)
@@ -201,6 +242,13 @@ func (p *Probe) Events() []*ebpf.Map {
 
 // Close closes the probe and releases resources
 func (p *Probe) Close() error {
+	// Stop the --dst-host re-resolve goroutine (if any) before the eBPF manager and
+	// its maps go away, so it cannot race a map Put against map teardown.
+	// p.dst is nil only if Initialize never got that far.
+	if p.dst != nil {
+		p.dst.Stop()
+	}
+
 	if p.Logger() == nil {
 		return p.BaseProbe.Close()
 	}
@@ -348,6 +396,9 @@ func (p *Probe) getManagerOptions() manager.Options {
 			{Name: "less52", Value: kernelLess52},
 			{Name: "target_cgroup_id", Value: cgroupId},
 		}
+		if len(p.config.DstFilters)+len(p.config.DstHosts) > 0 {
+			opts.ConstantEditors = append(opts.ConstantEditors, manager.ConstantEditor{Name: "dst_filter_enabled", Value: uint64(1)})
+		}
 	} else {
 		// Kernel < 5.2 does not support .rodata global variables, so PID/UID/cgroup filters cannot be applied.
 		if p.config.GetPid() != 0 {
@@ -361,6 +412,14 @@ func (p *Probe) getManagerOptions() manager.Options {
 		if p.config.GetCGroupPath() != "" {
 			p.Logger().Warn().Str("cgroupPath", p.config.GetCGroupPath()).
 				Msg("cgroup_path filter is not supported on kernel < 5.2, --cgroup_path filter will be ignored")
+		}
+		if len(p.config.DstFilters) > 0 {
+			p.Logger().Warn().Strs("dst", p.config.DstFilters).
+				Msg("dst filter is not supported on kernel < 5.2, --dst filter will be ignored")
+		}
+		if len(p.config.DstHosts) > 0 {
+			p.Logger().Warn().Strs("dst-host", p.config.DstHosts).
+				Msg("dst filter is not supported on kernel < 5.2, --dst-host filter will be ignored")
 		}
 	}
 
@@ -608,6 +667,11 @@ func (p *Probe) setupManagersText(sec, readSec, fn, readFn string) error {
 		},
 	}
 	p.mapNameToDecoder["events"] = &tlsDataEventDecoder{probe: p}
+
+	if p.config.WriteOnly {
+		p.Logger().Info().Msg("write-only: crypto/tls Read probes not attached")
+		return nil
+	}
 
 	readOffsets := p.config.ReadTlsAddrs
 	//p.bpfManager.Probes = []*manager.Probe{}

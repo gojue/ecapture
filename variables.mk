@@ -329,6 +329,7 @@ TARGETS += kern/openssl_3_4_0
 TARGETS += kern/openssl_3_4_1
 TARGETS += kern/openssl_3_5_0
 TARGETS += kern/gotls
+TARGETS += kern/tcp
 TARGETS += kern/bash
 
 ifeq ($(ANDROID),0)

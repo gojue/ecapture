@@ -36,7 +36,9 @@ struct go_tls_event {
     u32 tid;
     s32 data_len;
     u8 event_type;
-    u8 pad[3];      // Explicit padding for alignment
+    u8 last_seg;    // 1 on the event whose data ends its hooked write (see GOTLS_EMIT_SEG)
+    u8 seg_idx;     // index of this event's segment within its hooked write (0, 1, ...)
+    u8 pad;         // Explicit padding for alignment
     u32 fd;
     u8 src_ip[16];  // Support both IPv4 and IPv6
     u16 src_port;
@@ -46,6 +48,8 @@ struct go_tls_event {
     u8 ip_version;  // 4 for IPv4, 6 for IPv6
     u8 pad3;        // Explicit padding for alignment
     char comm[TASK_COMM_LEN];
+    u32 pad4;       // Explicit padding for alignment
+    u64 prev_ts;    // ts_ns of the previous hooked write on this connection (writes only; 0 if unknown)
     char data[MAX_DATA_SIZE_OPENSSL];
 };
 
@@ -82,6 +86,51 @@ struct {
     __uint(max_entries, 1);
 } gte_context_gen SEC(".maps");
 
+// Optional destination filter (--dst): when enabled, only connections whose remote
+// ip:port is present in gotls_dst_filter are captured. Other TLS calls return before
+// any payload is copied or emitted.
+const volatile u64 dst_filter_enabled = 0;
+
+struct gotls_dst_key {
+    u8 ip[16];  // IPv4 in the first 4 bytes, rest zero
+    u16 port;
+    u16 pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct gotls_dst_key);
+    __type(value, u8);
+    __uint(max_entries, 256);
+} gotls_dst_filter SEC(".maps");
+
+static __always_inline bool gotls_dst_allowed(struct go_tls_event *event) {
+    if (!dst_filter_enabled) {
+        return true;
+    }
+    struct gotls_dst_key key = {};
+    __builtin_memcpy(key.ip, event->dst_ip, sizeof(key.ip));
+    key.port = event->dst_port;
+    return bpf_map_lookup_elem(&gotls_dst_filter, &key) != NULL;
+}
+
+// Last hooked write per connection (pid + *tls.Conn), for go_tls_event.prev_ts: writes
+// on one connection are serialized by crypto/tls, so a consumer that reassembles the
+// connection's byte stream can tell an event's direct successor from a later write that
+// was dispatched before it.
+struct gotls_conn_key {
+    u64 conn;
+    u32 pid;
+    u32 pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct gotls_conn_key);
+    __type(value, u64);
+    __uint(max_entries, 10240);
+} gotls_last_write SEC(".maps");
+
 static __always_inline struct go_tls_event *get_gotls_event() {
     u32 zero = 0;
     struct go_tls_event *event = bpf_map_lookup_elem(&gte_context_gen, &zero);
@@ -93,6 +142,7 @@ static __always_inline struct go_tls_event *get_gotls_event() {
     event->tid = (__u32)id;
     event->event_type = GOTLS_EVENT_TYPE_WRITE;
     event->fd = 0;
+    event->prev_ts = 0;
     bpf_get_current_comm(event->comm, sizeof(event->comm));
 
     // Zero tuple fields explicitly: the struct is reused from a per-cpu map,
@@ -249,20 +299,28 @@ static __always_inline void fill_fd_and_addr_from_tls_conn(void *tls_conn_ptr,
     extract_addr_from_netfd_ptr(netfd_ptr, src_ip, src_port, dst_ip, dst_port, ip_version);
 }
 
-// Emit one 16KB segment; seg_idx must be a compile-time constant for verifier bounds.
-#define GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, seg_idx)               \
+// Emit one 16KB segment; seg_no must be a compile-time constant for verifier bounds.
+// last_seg is set when the segment ends the hooked write (full: its untruncated
+// length), so a consumer can tell a write that ends exactly on a segment boundary from
+// one whose next segment has not arrived yet; none is set when the write was cut at
+// GOTLS_MAX_SEGMENTS. seg_idx numbers the segments, so a consumer can tell a missing
+// segment (a failed bpf_probe_read skips its event) or a segment seen out of order.
+#define GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, seg_no)         \
     do {                                                                           \
-        const u32 _off = (u32)(seg_idx) * (max_chunk);                             \
+        const u32 _off = (u32)(seg_no) * (max_chunk);                             \
         if (_off < (total)) {                                                      \
             u32 _remain = (total) - _off;                                          \
             u32 _chunk = _remain < (max_chunk) ? (_remain & ((max_chunk) - 1))     \
                                              : (max_chunk);                        \
             if (_chunk > 0) {                                                      \
                 (event)->data_len = (s32)_chunk;                                   \
+                (event)->last_seg = (_off + _chunk == (full)) ? 1 : 0;             \
+                (event)->seg_idx = (u8)(seg_no);                                  \
                 if (bpf_probe_read_user(&(event)->data, _chunk,                   \
                                         (void *)((u64)(base) + (u64)_off)) == 0) { \
+                    /* emit only the header plus the bytes actually read */       \
                     bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, event,  \
-                                          sizeof(struct go_tls_event));            \
+                        __builtin_offsetof(struct go_tls_event, data) + _chunk);   \
                 }                                                                  \
             }                                                                      \
         }                                                                          \
@@ -280,28 +338,29 @@ static __always_inline int gotls_emit_payload(struct pt_regs *ctx,
     const u32 max_chunk = MAX_DATA_SIZE_OPENSSL;
     const u32 max_total = max_chunk * GOTLS_MAX_SEGMENTS;
     u32 total = (u32)total_len;
+    const u32 full = (u32)total_len;
     if (total > max_total) {
         total = max_total;
     }
 
     event->event_type = event_type;
 
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 0);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 1);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 2);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 3);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 4);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 5);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 6);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 7);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 8);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 9);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 10);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 11);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 12);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 13);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 14);
-    GOTLS_EMIT_SEG(ctx, event, base, total, max_chunk, 15);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 0);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 1);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 2);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 3);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 4);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 5);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 6);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 7);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 8);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 9);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 10);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 11);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 12);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 13);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 14);
+    GOTLS_EMIT_SEG(ctx, event, base, total, full, max_chunk, 15);
     return 0;
 }
 
@@ -339,6 +398,19 @@ static __always_inline int gotls_write(struct pt_regs *ctx, bool is_register_abi
                                     event->src_ip, &event->src_port,
                                     event->dst_ip, &event->dst_port,
                                     &event->ip_version, "WRITE");
+    if (!gotls_dst_allowed(event)) {
+        return 0;
+    }
+
+    struct gotls_conn_key ck = {};
+    ck.conn = (u64)tls_conn_ptr;
+    ck.pid = event->pid;
+    u64 *prev = bpf_map_lookup_elem(&gotls_last_write, &ck);
+    if (prev) {
+        event->prev_ts = *prev;
+    }
+    u64 now = event->ts_ns;
+    bpf_map_update_elem(&gotls_last_write, &ck, &now, BPF_ANY);
 
     debug_bpf_printk("gotls_write: pid=%u fd=%u ip_version=%u\n",
                      event->pid, event->fd, event->ip_version);
@@ -397,6 +469,9 @@ static __always_inline int gotls_read(struct pt_regs *ctx, bool is_register_abi)
                                     event->src_ip, &event->src_port,
                                     event->dst_ip, &event->dst_port,
                                     &event->ip_version, "READ");
+    if (!gotls_dst_allowed(event)) {
+        return 0;
+    }
 
     debug_bpf_printk("gotls_read: pid=%u fd=%u ip_version=%u\n",
                      event->pid, event->fd, event->ip_version);
