@@ -73,14 +73,18 @@ func (c *connectionCache) observe(event *ConnDataEvent) {
 		c.byPID = make(map[uint32]map[uint32]connectionInfo)
 		c.bySock = make(map[uint64]connectionKey)
 	}
-	if c.byPID[event.Pid] == nil {
-		c.byPID[event.Pid] = make(map[uint32]connectionInfo)
-	}
 	if previous, ok := c.byPID[event.Pid][event.Fd]; ok {
 		delete(c.bySock, previous.sock)
 	}
 	if previousKey, ok := c.bySock[event.Sock]; ok {
 		c.removeLocked(previousKey, event.Sock)
+	}
+	// removeLocked drops the per-PID map when it becomes empty, so create it
+	// only after the stale entry is gone. Creating it earlier leads to
+	// "assignment to entry in nil map" when the same sock shows up again for
+	// the same PID under a different fd.
+	if c.byPID[event.Pid] == nil {
+		c.byPID[event.Pid] = make(map[uint32]connectionInfo)
 	}
 	c.nextGeneration++
 	c.byPID[event.Pid][event.Fd] = connectionInfo{
