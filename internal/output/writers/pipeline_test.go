@@ -26,9 +26,12 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/net/websocket"
 	"golang.org/x/sys/unix"
 )
@@ -101,21 +104,23 @@ func TestCaptureArtifactsRequireFilesOrFIFOs(t *testing.T) {
 
 func TestJSONSinkAppendsSensitiveRecords(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "capture.jsonl")
+	var want string
 	for _, record := range []string{"first\n", "second\n"} {
 		sink, err := NewWriterFactory().CreateJSONSink(path)
 		if err != nil {
 			t.Fatal(err)
 		}
+		require.IsType(t, (*jsonFileSink)(nil), sink)
 		if _, err := sink.Write([]byte(record)); err != nil {
 			t.Fatal(err)
 		}
+		want += record
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want, string(data), "appended records must be visible before close")
 		if err := sink.Close(); err != nil {
 			t.Fatal(err)
 		}
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || string(data) != "first\nsecond\n" {
-		t.Fatalf("JSON sink append: %q, %v", data, err)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -127,6 +132,97 @@ func TestJSONSinkAppendsSensitiveRecords(t *testing.T) {
 	if _, err := NewWriterFactory().CreateJSONSink("stdout"); err == nil {
 		t.Fatal("JSON sink accepted terminal output")
 	}
+}
+
+type syncTestFile struct {
+	recordingSink
+	syncCalls atomic.Int32
+	onSync    func(int32) error
+}
+
+func (f *syncTestFile) Sync() error {
+	call := f.syncCalls.Add(1)
+	if f.onSync != nil {
+		return f.onSync(call)
+	}
+	return nil
+}
+
+func publishJSONLine(t *testing.T, sink ByteSink) {
+	t.Helper()
+	_, err := sink.Write([]byte("{}\n"))
+	require.NoError(t, err)
+	require.NoError(t, sink.Flush())
+}
+
+func TestJSONFileSyncRecordLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		file := &syncTestFile{}
+		sink := newJSONFileSink(file)
+		t.Cleanup(func() { require.NoError(t, sink.Close()) })
+		for range 99 {
+			publishJSONLine(t, sink)
+		}
+		synctest.Wait()
+		require.Equal(t, int32(0), file.syncCalls.Load())
+		publishJSONLine(t, sink)
+		synctest.Wait()
+		require.Equal(t, int32(1), file.syncCalls.Load())
+	})
+}
+
+func TestJSONFileSyncAgeAndConcurrentWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		file := &syncTestFile{onSync: func(call int32) error {
+			if call == 1 {
+				time.Sleep(time.Second)
+			}
+			return nil
+		}}
+		sink := newJSONFileSink(file)
+		t.Cleanup(func() { _ = sink.Close() })
+		time.Sleep(100 * time.Millisecond) // Measure the deadline from the first write.
+		publishJSONLine(t, sink)
+		time.Sleep(499 * time.Millisecond)
+		publishJSONLine(t, sink)
+		synctest.Wait()
+		require.Equal(t, int32(0), file.syncCalls.Load())
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, int32(1), file.syncCalls.Load(), "oldest record reached 500 ms")
+
+		start := time.Now()
+		publishJSONLine(t, sink)
+		require.Zero(t, time.Since(start), "write waited for the in-flight sync")
+		require.NoError(t, sink.Close())
+		require.Equal(t, time.Second, time.Since(start), "close must wait for the in-flight sync")
+		require.Equal(t, int32(2), file.syncCalls.Load(), "close must sync the last record")
+	})
+}
+
+func TestJSONFileReportsBackgroundSyncError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		syncErr := errors.New("sync failed")
+		retryErr := errors.New("final sync failed")
+		file := &syncTestFile{onSync: func(call int32) error {
+			if call == 1 {
+				return syncErr
+			}
+			return retryErr
+		}}
+		sink := newJSONFileSink(file)
+		t.Cleanup(func() { _ = sink.Close() })
+		publishJSONLine(t, sink)
+		time.Sleep(jsonSyncInterval)
+		synctest.Wait()
+		require.ErrorIs(t, sink.Flush(), syncErr)
+		n, err := sink.Write([]byte("later\n"))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, syncErr)
+		err = sink.Close()
+		require.ErrorIs(t, err, syncErr)
+		require.ErrorIs(t, err, retryErr)
+	})
 }
 
 func TestNativeFileURIPreservesLiteralEscapes(t *testing.T) {
