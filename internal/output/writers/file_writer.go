@@ -214,3 +214,112 @@ func (w *FileWriter) prepareWriteLocked() error {
 	}
 	return w.writeErr
 }
+
+const (
+	jsonSyncInterval = 500 * time.Millisecond
+	jsonSyncRecords  = 100
+)
+
+type jsonSyncFile interface {
+	io.WriteCloser
+	Name() string
+	Sync() error
+}
+
+// jsonFileSink appends each JSON line immediately. A single worker syncs
+// completed writes without holding the lock that serializes new records.
+type jsonFileSink struct {
+	file  jsonSyncFile
+	timer *time.Timer
+	done  chan struct{}
+
+	mu      sync.Mutex
+	pending int
+	closed  bool
+	failure error
+}
+
+func newJSONFileSink(file jsonSyncFile) *jsonFileSink {
+	s := &jsonFileSink{file: file, timer: time.NewTimer(jsonSyncInterval), done: make(chan struct{})}
+	s.timer.Stop()
+	go s.run()
+	return s
+}
+
+func (s *jsonFileSink) Name() string { return "file:" + s.file.Name() }
+
+func (s *jsonFileSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failure != nil {
+		return 0, s.failure
+	}
+	if s.closed {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := s.file.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	s.failure = err
+	if n > 0 {
+		s.pending++
+		switch s.pending {
+		case 1:
+			s.timer.Reset(jsonSyncInterval)
+		case jsonSyncRecords:
+			s.timer.Reset(0)
+		}
+	}
+	return n, err
+}
+
+// Write goes directly to the file, so every complete line is already visible.
+func (s *jsonFileSink) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failure
+}
+
+func (s *jsonFileSink) run() {
+	defer close(s.done)
+	for range s.timer.C {
+		s.mu.Lock()
+		pending, closing := s.pending, s.closed
+		s.pending = 0
+		// A threshold or close may have rearmed the timer since this tick.
+		s.timer.Stop()
+		s.mu.Unlock()
+
+		var err error
+		if pending > 0 {
+			err = s.file.Sync()
+		}
+		if closing {
+			s.mu.Lock()
+			s.failure = stderrors.Join(s.failure, err, s.file.Close())
+			s.mu.Unlock()
+			return
+		}
+		if err != nil {
+			s.mu.Lock()
+			s.failure = stderrors.Join(s.failure, err)
+			s.pending += pending // Retry the failed batch on close.
+			if !s.closed {
+				s.timer.Stop()
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *jsonFileSink) Close() error {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.timer.Reset(0)
+	}
+	s.mu.Unlock()
+	<-s.done
+	return s.Flush()
+}

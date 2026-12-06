@@ -40,6 +40,8 @@ type ByteSink interface {
 owns terminal/JSON publishers and the stream server. Handlers borrow them.
 `JSONPublisher` writes and flushes one v2 `LogEntry` per line, with ordered,
 bounded network I/O and latched errors; it never reconnects within a generation.
+Regular JSON files append each line immediately and sync in the background at
+100 pending records or 500 ms from the first one. Close syncs any remainder.
 `ConsolePublisher` serializes whole records. It prefixes each TEXT event once
 and preserves the payload bytes, including CRLF, blank lines and control bytes.
 It adds a final newline only when needed to separate the next record.
