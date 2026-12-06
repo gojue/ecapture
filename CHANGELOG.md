@@ -1,3 +1,24 @@
+# v2.12.1 (2026-12-06)
+
+## TLS capture fixes
+
+* Fixed an OpenSSL capture crash when the same process reported an existing socket under a different file descriptor. [#1112](https://github.com/gojue/ecapture/pull/1112)
+* GoTLS now resolves probe offsets correctly in externally linked Go binaries where native startup code precedes `runtime.text`. [#1105](https://github.com/gojue/ecapture/pull/1105)
+* On Linux, eCapture can find BoringSSL’s `ssl_log_secret` in the library’s ELF symbol table. On Android 14–16, the handshake fallback now labels TLS 1.3 client and server application traffic secrets according to the endpoint’s role. [#1107](https://github.com/gojue/ecapture/pull/1107) · [#1106](https://github.com/gojue/ecapture/pull/1106)
+* Android TLS CO-RE probes now use the running kernel’s `vmlinux` BTF for relocation. This avoids load failures caused by unrelated vendor module BTF. [#1109](https://github.com/gojue/ecapture/pull/1109)
+* Fixed a cleanup panic that could hide the original error when eBPF manager initialization failed. [#1103](https://github.com/gojue/ecapture/pull/1103)
+* OpenSSL hex dumps now show the event’s wall-clock timestamp, matching the plain-text output. [#1108](https://github.com/gojue/ecapture/pull/1108)
+
+## Output changes
+
+* `--output`, `--keylogfile`, and `--pcapfile` now accept named pipes (FIFOs) for JSON Lines, NSS key logs, and pcapng respectively. Create the FIFO and open its reader before starting eCapture. [#1102](https://github.com/gojue/ecapture/pull/1102)
+* Regular JSON output files append each line immediately and run `fsync` in the background after 100 pending records or 500 ms from the first pending record, whichever comes first. Closing the file syncs the remainder. Across three VM bursts under ext4 disk contention, missing output markers fell from 421 of 3,000 to zero. [#1114](https://github.com/gojue/ecapture/pull/1114)
+* Terminal text output prints one prefix per event and preserves line breaks in HTTP headers and bodies. Decoded text shows the PID and process name separately from the connection. In native `--model pcapng` mode, the terminal now shows only runtime logs. [#1099](https://github.com/gojue/ecapture/pull/1099) · [#1098](https://github.com/gojue/ecapture/pull/1098)
+
+[Full changelog for v2.12.0 to v2.12.1](https://github.com/gojue/ecapture/compare/v2.12.0...v2.12.1)
+
+<hr>
+
 # v2.12.0 (2026-11-21)
 
 ## Breaking Changes / Migration
