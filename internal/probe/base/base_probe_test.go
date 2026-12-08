@@ -15,12 +15,15 @@
 package base
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gojue/ecapture/v2/internal/config"
 	"github.com/gojue/ecapture/v2/internal/domain"
+	"github.com/gojue/ecapture/v2/internal/logger"
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
 )
 
@@ -213,4 +216,37 @@ type mockCloser struct {
 func (m *mockCloser) Close() error {
 	m.closed = true
 	return nil
+}
+
+type secretEvent struct {
+	domain.Event
+	stringCalls int
+}
+
+func (e *secretEvent) String() string { e.stringCalls++; return "SECRET" }
+func (e *secretEvent) UUID() string   { return "uuid-1234" }
+
+func TestLogDecodedEventDoesNotRenderPayload(t *testing.T) {
+	var buf bytes.Buffer
+	p := NewBaseProbe("test-probe")
+	p.logger = logger.New(&buf, true)
+	ev := &secretEvent{}
+	p.logDecodedEvent(ev)
+	if ev.stringCalls != 0 {
+		t.Fatalf("String() called %d times, want 0", ev.stringCalls)
+	}
+	out := buf.String()
+	if strings.Contains(out, "SECRET") {
+		t.Fatalf("payload leaked into log: %q", out)
+	}
+	if !strings.Contains(out, "uuid-1234") || !strings.Contains(out, "Perf event decoded") {
+		t.Fatalf("log missing uuid/message: %q", out)
+	}
+
+	buf.Reset()
+	p.logger = logger.New(&buf, false)
+	p.logDecodedEvent(ev)
+	if buf.Len() != 0 || ev.stringCalls != 0 {
+		t.Fatalf("info level wrote %q (String calls %d)", buf.String(), ev.stringCalls)
+	}
 }

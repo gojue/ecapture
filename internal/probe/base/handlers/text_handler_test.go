@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
@@ -277,5 +278,119 @@ func TestTextHandler_Close_ClosableWriter(t *testing.T) {
 	}
 	if !writer.closed {
 		t.Error("Writer should be closed")
+	}
+}
+
+// countingEvent counts String/StringHex calls.
+type countingEvent struct {
+	mockTLSDataEvent
+	strCalls int
+	hexCalls int
+	out      string
+}
+
+func (c *countingEvent) String() string    { c.strCalls++; return c.out }
+func (c *countingEvent) StringHex() string { c.hexCalls++; return c.out }
+
+func TestTextHandler_Handle_RendersOnce(t *testing.T) {
+	for _, hex := range []bool{false, true} {
+		ev := &countingEvent{out: "payload"}
+		h := NewTextHandler(newMockWriter(), hex)
+		if err := h.Handle(ev); err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+		if hex && (ev.hexCalls != 1 || ev.strCalls != 0) {
+			t.Errorf("hex: StringHex=%d String=%d, want 1/0", ev.hexCalls, ev.strCalls)
+		}
+		if !hex && (ev.strCalls != 1 || ev.hexCalls != 0) {
+			t.Errorf("text: String=%d StringHex=%d, want 1/0", ev.strCalls, ev.hexCalls)
+		}
+	}
+}
+
+func TestTextHandler_Handle_SingleTrailingNewline(t *testing.T) {
+	for in, want := range map[string]string{"abc": "abc\n", "abc\n": "abc\n"} {
+		w := newMockWriter()
+		h := NewTextHandler(w, false)
+		if err := h.Handle(&countingEvent{out: in}); err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+		if got := w.String(); got != want {
+			t.Errorf("input %q: got %q, want %q", in, got, want)
+		}
+	}
+}
+
+// lockedWriter serializes Write like the production writers do.
+type lockedWriter struct {
+	mu    sync.Mutex
+	lines int
+	bad   bool
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines++
+	if len(p) == 0 || p[len(p)-1] != '\n' || bytes.Count(p, []byte("\n")) != 1 {
+		l.bad = true
+	}
+	return len(p), nil
+}
+func (l *lockedWriter) Flush() error { return nil }
+func (l *lockedWriter) Close() error { return nil }
+func (l *lockedWriter) Name() string { return "locked" }
+
+func TestTextHandler_Handle_ConcurrentIsRaceFree(t *testing.T) {
+	w := &lockedWriter{}
+	h := NewTextHandler(w, false)
+	const goroutines, perG = 16, 200
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < perG; i++ {
+				ev := &countingEvent{out: fmt.Sprintf("goroutine-%d", g)}
+				if err := h.Handle(ev); err != nil {
+					t.Errorf("Handle: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if w.lines != goroutines*perG || w.bad {
+		t.Fatalf("lines=%d bad=%v", w.lines, w.bad)
+	}
+}
+
+func TestTextHandler_Handle_DropsOversizedBuffer(t *testing.T) {
+	w := newMockWriter()
+	h := NewTextHandler(w, false)
+	big := strings.Repeat("x", maxRetainedTextBuf+1)
+	if err := h.Handle(&countingEvent{out: big}); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if h.buf != nil {
+		t.Fatalf("retained %d-byte buffer, want nil", cap(h.buf))
+	}
+	if err := h.Handle(&countingEvent{out: "small"}); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if got := w.String(); got != big+"\nsmall\n" {
+		t.Fatalf("output corrupted after buffer reset (len %d)", len(got))
+	}
+}
+
+func BenchmarkTextHandlerHandle(b *testing.B) {
+	h := NewTextHandler(&lockedWriter{}, false)
+	ev := &countingEvent{out: strings.Repeat("x", 4096)}
+	b.ReportAllocs()
+	b.SetBytes(4096)
+	for i := 0; i < b.N; i++ {
+		if err := h.Handle(ev); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

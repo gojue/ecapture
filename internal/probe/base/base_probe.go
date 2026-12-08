@@ -456,7 +456,7 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
-		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
+		p.logDecodedEvent(event)
 
 		if mn, ok := domain.AsMonoNsEvent(event); ok {
 			p.logPerfDispatchDebug("no reorder", mn)
@@ -467,7 +467,23 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 	}
 }
 
+// logDecodedEvent records event identity at debug level. It never renders the
+// event (String) or its payload: the operational logger must not receive
+// captured data, and formatting is wasted work when debug is disabled.
+func (p *BaseProbe) logDecodedEvent(event domain.Event) {
+	ev := p.logger.Debug()
+	if !ev.Enabled() {
+		return
+	}
+	ev.Str("uuid", event.UUID()).
+		Str("event_go_type", fmt.Sprintf("%T", event)).
+		Msg("Perf event decoded")
+}
+
 func (p *BaseProbe) logPerfDispatchDebug(phase string, mn domain.MonoNsEvent) {
+	if !p.logger.Debug().Enabled() {
+		return
+	}
 	// Substrings "no reorder" / "after reorder" are relied on by external log verification tools.
 	p.logger.Debug().Msgf("%s perf dispatch (%s) mono_ns=%d", p.name, phase, mn.PerfMonoNs())
 }
@@ -532,7 +548,7 @@ func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder 
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
-		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
+		p.logDecodedEvent(event)
 
 		mn, ok := domain.AsMonoNsEvent(event)
 		if !ok {
