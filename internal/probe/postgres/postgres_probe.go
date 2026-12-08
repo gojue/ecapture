@@ -122,11 +122,16 @@ func (p *Probe) Stop(ctx context.Context) error {
 
 // Close closes the PostgreSQL probe and releases resources
 func (p *Probe) Close() error {
-	// Stop eBPF manager if running
+	// Stop eBPF manager if running. A stop failure (for example a manager
+	// whose Start failed) must not skip BaseProbe.Close, which still has to
+	// release the readers, dispatcher and output handlers.
 	if p.bpfManager != nil {
 		if err := p.bpfManager.Stop(manager.CleanAll); err != nil {
-			return errors.Wrap(errors.ErrCodeProbeClose, "failed to stop eBPF manager", err)
+			if l := p.Logger(); l != nil {
+				l.Warn().Err(err).Msg("Failed to stop eBPF manager")
+			}
 		}
+		p.bpfManager = nil
 	}
 
 	// Close base probe

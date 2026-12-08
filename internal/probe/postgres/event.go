@@ -116,8 +116,9 @@ func (e *Event) String() string {
 
 // StringHex returns a hexadecimal string representation of the event
 func (e *Event) StringHex() string {
+	query := unix.ByteSliceToString(e.Query[:])
 	return fmt.Sprintf("PID=0x%x Timestamp=0x%x Query=%x Comm=%x",
-		e.Pid, e.Timestamp, e.Query[:32], e.Comm)
+		e.Pid, e.Timestamp, query, e.Comm)
 }
 
 // Clone creates a deep copy of the event
