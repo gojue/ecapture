@@ -66,6 +66,7 @@ const (
 // process-lifetime output services owned by runProbe.
 type CLIConfig struct {
 	config.CommonConfig
+	NoUpgradeCheck bool
 	PerCpuMapPages int
 	Outputs        []string
 	ConfigListen   string
@@ -158,6 +159,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&globalConf.ConfigListen, "config-listen", "", "Listen on `host:port` for HTTP configuration updates (disabled by default)")
 	rootCmd.PersistentFlags().StringVar(&globalConf.StreamListen, "stream-listen", "", "Serve Protobuf v2 subscriptions at `ws://host:port/path` using the ecapture.v2 WebSocket subprotocol (disabled by default)")
 	rootCmd.PersistentFlags().Uint64VarP(&globalConf.TruncateSize, "tsize", "t", defaultTruncateSize, "Text truncation limit in `bytes` (currently unused)")
+	rootCmd.PersistentFlags().BoolVar(&globalConf.NoUpgradeCheck, "no-upgrade-check", false, "Disable the occasional release check against "+urlReleasesCN+" (or set "+noUpgradeCheckEnv+"=1)")
 	rootCmd.SilenceUsage = true
 }
 
@@ -447,19 +449,23 @@ func runProbe(probeType factory.ProbeType, probeConfig domain.Configuration) (ru
 	defer cancel()
 	collector := newCollectorInfo(os.Args)
 
-	// upgrade check
-	go func() {
-		// 1/10 概率触发
-		if time.Now().UnixNano()%10 != 0 {
-			return
-		}
-		tags, upgradeUrl, e := upgradeCheck(ctx)
-		if e != nil {
-			logger.Debug().Msgf("upgrade check failed: %s", e.Error())
-			return
-		}
-		logger.Warn().Msgf("A new version %s is available:%s", tags, upgradeUrl)
-	}()
+	// upgrade check, see "Privacy and network egress" in README.md
+	if upgradeCheckDisabled(globalConf.NoUpgradeCheck) {
+		logger.Debug().Msg("upgrade check disabled")
+	} else {
+		go func() {
+			// 1/10 概率触发
+			if time.Now().UnixNano()%10 != 0 {
+				return
+			}
+			tags, upgradeUrl, e := upgradeCheck(ctx)
+			if e != nil {
+				logger.Debug().Msgf("upgrade check failed: %s", e.Error())
+				return
+			}
+			logger.Warn().Msgf("A new version %s is available:%s", tags, upgradeUrl)
+		}()
+	}
 
 	stopper := make(chan os.Signal, 1)
 	signal.Notify(stopper, os.Interrupt, syscall.SIGTERM)

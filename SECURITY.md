@@ -68,6 +68,7 @@ eCapture is a powerful security auditing tool that requires elevated privileges.
 
 - [docs/minimum-privileges.md](docs/minimum-privileges.md) — Required Linux capabilities and least-privilege configuration
 - [docs/defense-detection.md](docs/defense-detection.md) — How to detect and defend against unauthorized use of eCapture
+- Network egress: eCapture occasionally contacts `image.cnxct.com` to check for a new release; see "Privacy and network egress" in [README.md](README.md) for what is sent and how to disable it (`--no-upgrade-check`).
 
 ## Acknowledgments
 

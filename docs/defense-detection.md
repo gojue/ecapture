@@ -133,6 +133,9 @@ Inspect the addresses configured on the running process:
 - Each `--output tcp://host:port` destination creates an outbound TCP connection
   carrying JSON Lines to the configured receiver. Outgoing WebSocket output
   is not supported.
+- About 1 in 10 capture runs sends one HTTPS request to `image.cnxct.com`
+  (release check, User-Agent `eCapture Cli (...)`) unless `--no-upgrade-check`
+  or `ECAPTURE_NO_UPGRADE_CHECK=1` is set; it carries no captured data.
 
 ```bash
 # Inspect listeners and established connections, then correlate their owners

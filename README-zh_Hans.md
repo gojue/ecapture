@@ -351,6 +351,15 @@ https://github.com/user-attachments/assets/c8b7a84d-58eb-4fdb-9843-f775c97bdbfb
 - [**性能基准测试**](docs/performance-benchmarks.md) — 可重复的性能开销与事件丢失测量方法
 - [**发布验证**](docs/release-verification.md) — 如何验证发布产物的完整性
 
+# 隐私与网络出站
+
+运行捕获模块时，约每 10 次会有 1 次在后台检查新版本：向
+`https://image.cnxct.com/repos/gojue/ecapture/releases/latest?ver=<构建版本>`（项目作者的 `cnxct.com` 域名）
+发送一次 HTTPS `GET`（超时 3 秒，遵循 `HTTPS_PROXY`），User-Agent 形如
+`eCapture Cli (<系统名> <内核版本> <架构>)`，即捕获主机上 `uname -srm` 的输出。构建版本即 `ecapture --version`
+显示的字符串。响应只用于输出“有新版本”的日志；不会下载或安装任何内容，也不会发送捕获数据、主机名、配置或命令行。
+可通过 `--no-upgrade-check` 或环境变量 `ECAPTURE_NO_UPGRADE_CHECK=1` 关闭该检查。
+
 # 贡献
 
 请参考 [CONTRIBUTING](./CONTRIBUTING.md) 了解提交补丁、问题反馈和贡献流程，感谢您的支持与参与。

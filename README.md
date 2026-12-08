@@ -357,6 +357,21 @@ For details of the Protobuf log schema used by eCapture/eCaptureQ, see:
 - [**Performance benchmarks**](docs/performance-benchmarks.md) — repeatable overhead and event-loss measurements
 - [**Release verification**](docs/release-verification.md) — how to verify the integrity of release artifacts
 
+# Privacy and network egress
+
+On roughly 1 in 10 runs of a capture module, eCapture checks for a newer
+release in the background. It sends one HTTPS `GET` (3 s timeout, honouring
+`HTTPS_PROXY`) to
+`https://image.cnxct.com/repos/gojue/ecapture/releases/latest?ver=<build version>`,
+on the project author's `cnxct.com` domain, with a User-Agent of the form
+`eCapture Cli (<sysname> <kernel release> <machine>)`, as `uname -srm` prints
+it for the capture host. The build version is the string shown by
+`ecapture --version`. The reply is only used to log a "new version available"
+message; nothing is downloaded or installed. Apart from the source IP address
+seen by the server, no captured data, host name, configuration or command line
+is sent. Disable the check with `--no-upgrade-check` or
+`ECAPTURE_NO_UPGRADE_CHECK=1`.
+
 # Contributing
 
 See [CONTRIBUTING](./CONTRIBUTING.md) for details on submitting patches and the contribution workflow.

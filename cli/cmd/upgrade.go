@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 
@@ -90,4 +91,21 @@ func byteToString(b []byte) string {
 		n++
 	}
 	return string(b[:n])
+}
+
+// noUpgradeCheckEnv disables the release check like --no-upgrade-check.
+const noUpgradeCheckEnv = "ECAPTURE_NO_UPGRADE_CHECK"
+
+// upgradeCheckDisabled reports whether the occasional release check is opted
+// out, through --no-upgrade-check or a true value (1, true, yes, on) of
+// ECAPTURE_NO_UPGRADE_CHECK.
+func upgradeCheckDisabled(flagValue bool) bool {
+	if flagValue {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(noUpgradeCheckEnv))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
