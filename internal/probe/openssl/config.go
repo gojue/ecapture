@@ -46,6 +46,18 @@ type Config struct {
 	config.CaptureInterfaceConfig
 	OpensslPath string `json:"opensslpath"` // Path to libssl.so
 
+	// OpensslPaths lists further libssl.so paths; the repeatable --libssl
+	// flag fills it. Validate merges it with OpensslPath and deduplicates
+	// the result. A single resulting path is moved to OpensslPath, so a
+	// one-library configuration keeps its historical shape; several paths
+	// stay here, OpensslPath is cleared and each library is detected into
+	// Libraries.
+	OpensslPaths []string `json:"opensslpaths,omitempty"`
+
+	// Libraries holds one detection result per library when several are
+	// configured. Validate rebuilds it on every run.
+	Libraries []LibraryInfo `json:"libraries,omitempty"`
+
 	// Capture mode configuration
 	CaptureMode string `json:"capturemode"` // "text", "keylog", or "pcap"
 	TextSource  string `json:"text_source"` // "hook" or "pcapng"; empty defaults to pcapng in text mode
@@ -82,22 +94,39 @@ func (c *Config) Validate() error {
 		return errors.NewConfigurationError("openssl config validation failed", err)
 	}
 
-	// Detect OpenSSL library (platform-specific)
-	if err := c.detectOpenSSL(); err != nil {
+	paths, err := c.requestedLibraryPaths()
+	if err != nil {
 		return errors.NewConfigurationError("openssl detection failed", err)
 	}
+	if len(paths) > 1 {
+		// Several libraries: detect each one separately.
+		if err := c.detectLibraries(paths); err != nil {
+			return errors.NewConfigurationError("openssl detection failed", err)
+		}
+	} else {
+		if len(paths) == 1 {
+			c.OpensslPath = paths[0]
+		}
+		c.OpensslPaths = nil
+		c.Libraries = nil
 
-	// Detect version (platform-specific)
-	if err := c.detectOS(); err != nil {
-		return errors.NewConfigurationError("openssl version detection failed", err)
-	}
+		// Detect OpenSSL library (platform-specific)
+		if err := c.detectOpenSSL(); err != nil {
+			return errors.NewConfigurationError("openssl detection failed", err)
+		}
 
-	if err := c.getSslBpfFile(c.OpensslPath, c.SslVersion); err != nil {
-		return errors.NewConfigurationError("openssl bpf file detection failed", err)
-	}
+		// Detect version (platform-specific)
+		if err := c.detectOS(); err != nil {
+			return errors.NewConfigurationError("openssl version detection failed", err)
+		}
 
-	if err := c.validateConfig(); err != nil {
-		return errors.NewConfigurationError("openssl config validation failed", err)
+		if err := c.getSslBpfFile(c.OpensslPath, c.SslVersion); err != nil {
+			return errors.NewConfigurationError("openssl bpf file detection failed", err)
+		}
+
+		if err := c.validateConfig(); err != nil {
+			return errors.NewConfigurationError("openssl config validation failed", err)
+		}
 	}
 
 	// Validate cgroup path (platform-specific, Linux only)
@@ -113,7 +142,12 @@ func (c *Config) Validate() error {
 		return errors.NewConfigurationError("capture mode validation failed", err)
 	}
 
-	if c.IsBoringSSL && (c.CaptureMode != handlers.ModeText || c.TextSource == handlers.TextSourcePcapng) {
+	needsMasterSecrets := c.CaptureMode != handlers.ModeText || c.TextSource == handlers.TextSourcePcapng
+	if c.multipleLibraries() {
+		if needsMasterSecrets {
+			c.resolveBoringSSLKeylogAddrs()
+		}
+	} else if c.IsBoringSSL && needsMasterSecrets {
 		address, err := findBoringSSLKeylogAddress(c.OpensslPath)
 		if err != nil {
 			// Stripped libraries without Android's mini debug symbol table keep
@@ -200,6 +234,14 @@ func (c *Config) validatePcapngTextSource() error {
 
 // IsSupportedVersion checks if the detected version is supported.
 func (c *Config) IsSupportedVersion() bool {
+	if c.multipleLibraries() {
+		for _, lib := range c.Libraries {
+			if lib.SslVersion == "" || lib.SslBpfFile == "" {
+				return false
+			}
+		}
+		return true
+	}
 	return c.SslVersion != ""
 }
 

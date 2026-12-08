@@ -177,9 +177,10 @@ func TestProbe_CloseAfterManagerInitFailure(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = reader.Close() })
 				probe.TrackReader(reader)
-				probe.bpfManager = &manager.Manager{}
+				mgr := &manager.Manager{}
+				probe.managers = []*loadedManager{{asset: name, mgr: mgr, initAttempted: true}}
 				const missingConstant = "ecapture_test_missing_constant"
-				err = probe.bpfManager.InitWithOptions(bytes.NewReader(bytecode), manager.Options{
+				err = mgr.InitWithOptions(bytes.NewReader(bytecode), manager.Options{
 					ConstantEditors: []manager.ConstantEditor{{
 						Name: missingConstant, Value: uint64(1), FailOnMissing: true,
 					}},

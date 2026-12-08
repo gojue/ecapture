@@ -39,7 +39,7 @@ concurrent probe use begins.
 
 | CLI | Go package | Main eBPF source | Notes |
 | --- | --- | --- | --- |
-| `tls` | `internal/probe/openssl` | `kern/openssl*_kern.c`, `kern/boringssl*_kern.c` | OpenSSL/BoringSSL; text (hook or pcapng source), keylog, pcapng |
+| `tls` | `internal/probe/openssl` | `kern/openssl*_kern.c`, `kern/boringssl*_kern.c` | OpenSSL/BoringSSL; text (hook or pcapng source), keylog, pcapng; repeatable `--libssl` (one eBPF manager per detected asset; connect tracking and pcapng TC capture attach once, with the first manager) |
 | `gotls` | `internal/probe/gotls` | `kern/gotls_kern.c` | Go symbol/ABI discovery; text (hook or pcapng source), keylog, pcapng |
 | `gnutls` | `internal/probe/gnutls` | `kern/gnutls_*_kern.c` | Versioned offsets; text (hook or pcapng source), keylog, pcapng |
 | `nspr` (`nss` alias) | `internal/probe/nspr` | `kern/nspr_kern.c` | NSS/NSPR |

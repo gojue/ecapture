@@ -52,12 +52,13 @@ var opensslCmd = &cobra.Command{
 ecapture tls --model text --text-source pcapng --output stdout --output capture.jsonl
 ecapture tls --model text --text-source pcapng --stream-listen ws://127.0.0.1:28257/events
 ecapture tls --model keylog --keylogfile capture.keys --libssl /usr/lib/x86_64-linux-gnu/libssl.so.3
+ecapture tls --model pcapng --pcapfile capture.pcapng -i eth0 --libssl /usr/lib/x86_64-linux-gnu/libssl.so.3 --libssl /opt/app/lib/libssl.so.1.1
 ecapture tls --model pcapng --pcapfile android.pcapng -i wlan0 --libssl /apex/com.android.conscrypt/lib64/libssl.so`,
 	RunE: openSSLCommandFunc,
 }
 
 func init() {
-	opensslCmd.PersistentFlags().StringVar(&opensslConfig.OpensslPath, "libssl", "", "Path to the OpenSSL or BoringSSL shared library (searches standard library paths if omitted)")
+	opensslCmd.PersistentFlags().StringArrayVar(&opensslConfig.OpensslPaths, "libssl", nil, "Path to the OpenSSL or BoringSSL shared library; repeat to capture several libraries in one run (searches standard library paths if omitted)")
 	opensslCmd.PersistentFlags().StringVar(&globalConf.CGroupPath, "cgroup_path", "", tlsCgroupHelp)
 	opensslCmd.PersistentFlags().StringVarP(&opensslConfig.CaptureMode, "model", "m", "text", tlsModeHelp)
 	opensslCmd.PersistentFlags().StringVar(&opensslConfig.TextSource, "text-source", handlers.TextSourcePcapng, tlsTextSourceHelp)

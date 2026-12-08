@@ -74,7 +74,7 @@ asset mode deliberately. `truncate_size` has no production consumer.
 
 | Module | Fields | Definition |
 | --- | --- | --- |
-| TLS | `opensslpath`, `capturemode`, `text_source`, `keylogfile`, `pcapfile`, `ifname`, `pcapfilter` | [config.go](../internal/probe/openssl/config.go) |
+| TLS | `opensslpath`, `opensslpaths`, `capturemode`, `text_source`, `keylogfile`, `pcapfile`, `ifname`, `pcapfilter` | [config.go](../internal/probe/openssl/config.go) |
 | GoTLS | `elf_path`, `capture_mode`, `text_source`, `keylog_file`, `pcap_file`, `ifname`, `pcap_filter` | [config.go](../internal/probe/gotls/config.go) |
 | GnuTLS | `gnutlspath`, `capturemode`, `text_source`, `keylogfile`, `pcapfile`, `ifname`, `pcapfilter` | [config.go](../internal/probe/gnutls/config.go) |
 
@@ -83,6 +83,10 @@ mode values). Core integrations use `text_source: "pcapng"`. Interface selection
 prefers a usable default-route Ethernet interface, then counters or an up
 interface; startup logs identify it. Set `ifname` explicitly to override.
 `text_source: "hook"` remains available during plaintext-hook deprecation.
+
+`opensslpaths` is the list form of `opensslpath` (the repeatable `--libssl`
+flag). Both are merged and deduplicated; with several libraries each one is
+detected separately, so `sslversion` must be omitted.
 
 ## Examples
 
