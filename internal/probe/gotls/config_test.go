@@ -134,45 +134,6 @@ func TestConfig_GetBPFFileName(t *testing.T) {
 	}
 }
 
-func TestDetectGoVersion(t *testing.T) {
-	version := detectGoVersion()
-	if version == "" {
-		t.Error("detectGoVersion() returned empty string")
-	}
-
-	expectedVersion := runtime.Version()
-	if version != expectedVersion {
-		t.Errorf("expected version='%s', got '%s'", expectedVersion, version)
-		return
-	}
-}
-
-func TestIsGoVersionSupported(t *testing.T) {
-	tests := []struct {
-		name      string
-		version   string
-		supported bool
-	}{
-		{"Go 1.16", "go1.16.0", false},
-		{"Go 1.17", "go1.17.0", true},
-		{"Go 1.18", "go1.18.0", true},
-		{"Go 1.19", "go1.19.0", true},
-		{"Go 1.20", "go1.20.0", true},
-		{"Go 1.21", "go1.21.0", true},
-		{"Go 2.0", "go2.0.0", true},
-		{"Invalid", "invalid", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			supported := isGoVersionSupported(tt.version)
-			if supported != tt.supported {
-				t.Errorf("isGoVersionSupported(%s) = %v, want %v", tt.version, supported, tt.supported)
-			}
-		})
-	}
-}
-
 func TestConfig_ValidateNetworkInterface(t *testing.T) {
 	// This test only runs if we can find a valid network interface
 	ifaces, err := os.ReadDir("/sys/class/net")

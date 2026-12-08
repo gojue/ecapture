@@ -223,21 +223,6 @@ func (p *Probe) Close() error {
 	return err
 }
 
-// GetDecoder implements EventDecoder interface.
-func (p *Probe) GetDecoder(em *ebpf.Map) (domain.Event, bool) {
-	for i, m := range p.eventMaps {
-		if m == em {
-			if i == 0 || len(p.eventMaps) == 1 {
-				return &GoTLSDataEvent{}, true
-			}
-			if i == 1 {
-				return &MasterSecretEvent{}, true
-			}
-		}
-	}
-	return nil, false
-}
-
 // setupManager configures the eBPF manager with probes.
 func (p *Probe) setupManager() error {
 	var gotlsConf = p.config

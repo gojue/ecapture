@@ -28,8 +28,7 @@ import (
 )
 
 const (
-	MaxDataSizeZsh       = 256
-	ZshEventTypeReadline = 0
+	MaxDataSizeZsh = 256
 )
 
 // Event represents a Zsh command event from eBPF.

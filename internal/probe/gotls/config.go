@@ -15,7 +15,6 @@
 package gotls
 
 import (
-	"bytes"
 	"debug/buildinfo"
 	"debug/elf"
 	"debug/gosym"
@@ -390,113 +389,10 @@ func (c *Config) GetBPFFileName() string {
 	return "gotls_kern.o"
 }
 
-// detectGoVersion detects the Go runtime version
-func detectGoVersion() string {
-	// Get Go version from runtime
-	version := runtime.Version()
-	// version is like "go1.21.0" or "go1.20.1"
-	return version
-}
-
-// isGoVersionSupported checks if the Go version is supported
-// We support Go 1.17+ as crypto/tls major changes happened in 1.17
-func isGoVersionSupported(version string) bool {
-	// Remove "go" prefix
-	version = strings.TrimPrefix(version, "go")
-
-	// Parse major.minor version
-	var major, minor int
-	_, err := fmt.Sscanf(version, "%d.%d", &major, &minor)
-	if err != nil {
-		return false
-	}
-
-	// Check if Go 1.17 or later
-	if major > 1 {
-		return true
-	}
-	if major == 1 && minor >= 17 {
-		return true
-	}
-
-	return false
-}
-
-// isRegisterABI checks if the Go version uses register-based ABI
-// Go 1.17+ uses register-based ABI, earlier versions use stack-based ABI
-func isRegisterABI(version string) bool {
-	// Remove "go" prefix
-	version = strings.TrimPrefix(version, "go")
-
-	// Parse major.minor version
-	var major, minor int
-	_, err := fmt.Sscanf(version, "%d.%d", &major, &minor)
-	if err != nil {
-		return false
-	}
-
-	// Go 1.17+ uses register-based ABI
-	if major > 1 {
-		return true
-	}
-	if major == 1 && minor >= 17 {
-		return true
-	}
-
-	return false
-}
-
 // Bytes serializes the configuration to JSON bytes (using BaseConfig implementation)
 func (c *Config) Bytes() []byte {
 	// Use BaseConfig's Bytes method which handles JSON serialization properly
 	return c.BaseConfig.Bytes()
-}
-
-// readGoSymbolTable reads the Go symbol table from the ELF file
-func (c *Config) readGoSymbolTable(elfFile *elf.File, goVersion string) (*gosym.Table, error) {
-	// Try different section names for gopclntab
-	sectionNames := []string{".gopclntab", ".data.rel.ro.gopclntab", ".data.rel.ro"}
-
-	var pclnData []byte
-	for _, name := range sectionNames {
-		section := elfFile.Section(name)
-		if section != nil {
-			data, err := section.Data()
-			if err != nil {
-				continue
-			}
-
-			// Find gopclntab by magic number
-			magic := magicNumber(goVersion)
-			index := bytes.Index(data, magic)
-			if index >= 0 {
-				pclnData = data[index:]
-				break
-			}
-		}
-	}
-
-	if pclnData == nil {
-		return nil, fmt.Errorf("gopclntab not found in ELF file")
-	}
-
-	// Extract text start address from pclntab
-	ptrSize := uint32(pclnData[7])
-	var textStart uint64
-	if ptrSize == 4 {
-		textStart = uint64(binary.LittleEndian.Uint32(pclnData[8+2*ptrSize:]))
-	} else {
-		textStart = binary.LittleEndian.Uint64(pclnData[8+2*ptrSize:])
-	}
-
-	// Create line table and symbol table
-	lineTable := gosym.NewLineTable(pclnData, textStart)
-	symTable, err := gosym.NewTable([]byte{}, lineTable)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create symbol table: %w", err)
-	}
-
-	return symTable, nil
 }
 
 // magicNumber returns the magic number for the given Go version
@@ -516,24 +412,6 @@ func magicNumber(goVersion string) []byte {
 
 	binary.LittleEndian.PutUint32(bs, magic)
 	return bs
-}
-
-// addrToOffset converts a virtual address to a file offset
-func (c *Config) addrToOffset(elfFile *elf.File, addr uint64) uint64 {
-	// Find the program segment containing this address
-	for _, prog := range elfFile.Progs {
-		if prog.Type != elf.PT_LOAD || (prog.Flags&elf.PF_X) == 0 {
-			continue
-		}
-
-		if prog.Vaddr <= addr && addr < (prog.Vaddr+prog.Memsz) {
-			// Convert virtual address to file offset
-			return addr - prog.Vaddr + prog.Off
-		}
-	}
-
-	// If not found in any segment, return the address directly
-	return addr
 }
 
 // GetCaptureMode returns the capture mode (text, keylog, or pcap).
