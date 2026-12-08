@@ -70,6 +70,9 @@
 // quic_conn_st->tls
 #define QUIC_CONN_ST_TLS 0x78
 
+// quic_xso_st->conn
+#define QUIC_XSO_ST_CONN 0x78
+
 #define SSL_ST_VERSION SSL_CONNECTION_ST_VERSION
 
 #define SSL_ST_WBIO SSL_CONNECTION_ST_WBIO

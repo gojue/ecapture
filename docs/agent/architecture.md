@@ -231,6 +231,23 @@ exact go-bindata key before a probe attempts to load it.
 
 ## Current implementation boundaries
 
+- OpenSSL >= 3.2 QUIC objects (`ssl_st.type` other than
+  `SSL_TYPE_SSL_CONNECTION`) are recognized by `openssl_ssl_type` in
+  `kern/openssl.h`, which reads the `SSL_ST_TYPE` offset that only 3.2+
+  assets define, and `openssl_resolve_tls_connection` maps them to the inner
+  `SSL_CONNECTION` that holds the TLS state: `qc->tls` for a QUIC connection
+  (`QUIC_CONN_ST_TLS`) and `xso->conn->tls` for a QUIC stream
+  (`QUIC_XSO_ST_CONN`; both offsets are emitted by the 3.2/3.5 generators in
+  `utils/`). The 3.2+ master-key probe reads client random and secrets from
+  that inner connection, so the native OpenSSL QUIC stack produces keylog
+  lines too; the text-mode `SSL_read`/`SSL_write` probes capture the stream
+  plaintext, take `version` from the inner connection and report `fd` as
+  zero (the QUIC network BIO is not covered by the offsets). Objects of
+  unknown type, or unreadable pointers on the way, are skipped instead of
+  being read with `SSL_CONNECTION_ST_*` offsets. Pre-3.2 assets compile all
+  of this out. `TestOpenSSLQuicObjectGuard` in `test/kern` pins the
+  contract.
+
 - GnuTLS version selection is patch-specific because its master-secret offsets
   vary across releases. Keep `gnuTLSVersionAssets`, the matching C sources,
   and `variables.mk:TARGETS` synchronized.

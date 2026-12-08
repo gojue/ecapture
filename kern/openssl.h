@@ -25,6 +25,67 @@ enum ssl_data_event_type { kSSLRead, kSSLWrite };
 #define INVALID_FD 0
 #define DEFAULT_BIO_TYPE 0
 
+// ssl_st.type values of OpenSSL >= 3.2 (ssl/ssl_local.h). SSL_read, SSL_write
+// and the handshake entry points also accept QUIC connection and stream
+// objects, whose layout after the common ssl_st header is not SSL_CONNECTION,
+// so SSL_CONNECTION_ST_* offsets must not be applied to them.
+#define SSL_TYPE_SSL_CONNECTION 0
+#define SSL_TYPE_QUIC_CONNECTION 1
+#define SSL_TYPE_QUIC_XSO 2
+
+// openssl_ssl_type returns ssl_st.type. Assets for OpenSSL < 3.2 define no
+// SSL_ST_TYPE: every object is a TLS connection. If the field cannot be read
+// the object is treated as TLS, which matches the behaviour before the type
+// checks existed.
+static __always_inline int openssl_ssl_type(void *ssl) {
+#ifdef SSL_ST_TYPE
+    int type = SSL_TYPE_SSL_CONNECTION;
+    if (openssl_probe_read_user(&type, sizeof(type), (void *)((uintptr_t)ssl + SSL_ST_TYPE)) != 0) {
+        return SSL_TYPE_SSL_CONNECTION;
+    }
+    return type;
+#else
+    return SSL_TYPE_SSL_CONNECTION;
+#endif
+}
+
+// openssl_resolve_tls_connection maps any SSL object to the SSL_CONNECTION
+// that holds its TLS state: the object itself for TLS, qc->tls for a QUIC
+// connection (QUIC_CONN_ST_TLS) and xso->conn->tls for a QUIC stream
+// (QUIC_XSO_ST_CONN). It returns NULL when the asset lacks the offsets for
+// the object's type or a pointer on the way cannot be read.
+static __always_inline void *openssl_resolve_tls_connection(void *ssl) {
+    int type = openssl_ssl_type(ssl);
+    if (type == SSL_TYPE_SSL_CONNECTION) {
+        return ssl;
+    }
+#ifdef QUIC_XSO_ST_CONN
+    if (type == SSL_TYPE_QUIC_XSO) {
+        void *conn = NULL;
+        if (openssl_probe_read_user(&conn, sizeof(conn), (void *)((uintptr_t)ssl + QUIC_XSO_ST_CONN)) != 0 ||
+            conn == NULL) {
+            return NULL;
+        }
+        ssl = conn;
+        type = openssl_ssl_type(ssl);
+    }
+#endif
+#ifdef QUIC_CONN_ST_TLS
+    if (type == SSL_TYPE_QUIC_CONNECTION) {
+        void *tls = NULL;
+        if (openssl_probe_read_user(&tls, sizeof(tls), (void *)((uintptr_t)ssl + QUIC_CONN_ST_TLS)) != 0 ||
+            tls == NULL) {
+            return NULL;
+        }
+        if (openssl_ssl_type(tls) != SSL_TYPE_SSL_CONNECTION) {
+            return NULL;
+        }
+        return tls;
+    }
+#endif
+    return NULL;
+}
+
 struct ssl_data_event_t {
     enum ssl_data_event_type type;
     u64 timestamp_ns;
@@ -277,20 +338,33 @@ static __always_inline int probe_entry_SSL(struct pt_regs* ctx, void *map, int b
     u64 *ssl_ver_ptr;
     u64 ssl_version = 0;
     int ret;
+    // QUIC objects (OpenSSL >= 3.2) carry the stream plaintext in buf, but
+    // their SSL_CONNECTION fields live behind qc->tls. Read the version from
+    // that inner connection when the asset can reach it, keep fd at zero (the
+    // QUIC network BIO is not covered by the offsets) and never apply
+    // SSL_CONNECTION_ST_* offsets to the QUIC object itself.
+    void *tls = openssl_resolve_tls_connection(ssl);
+    int is_tls = (tls == ssl);
 
 #ifndef SSL_SESSION_ST_SSL_VERSION
-    ssl_ver_ptr = (u64 *)((uintptr_t)ssl + SSL_ST_VERSION);
-    ret = openssl_probe_read_user(&ssl_version, sizeof(ssl_version), (void *)ssl_ver_ptr);
-    if (ret) {
-        debug_bpf_printk("(OPENSSL) bpf_probe_read ssl_ver_ptr failed, ret: %d\n", ret);
+    if (tls != NULL) {
+        ssl_ver_ptr = (u64 *)((uintptr_t)tls + SSL_ST_VERSION);
+        ret = openssl_probe_read_user(&ssl_version, sizeof(ssl_version), (void *)ssl_ver_ptr);
+        if (ret) {
+            debug_bpf_printk("(OPENSSL) bpf_probe_read ssl_ver_ptr failed, ret: %d\n", ret);
+        }
     }
 #endif
 
     u32 fd = 0;
     u32 bio_type = 0;
-    ret = process_SSL_bio(ssl, bio_offset, &fd, &bio_type);
-    if (ret == 0) {
-        debug_bpf_printk("openssl uprobe/SSL entry fd: %d, version: %d\n", fd, ssl_version);
+    if (is_tls) {
+        ret = process_SSL_bio(ssl, bio_offset, &fd, &bio_type);
+        if (ret == 0) {
+            debug_bpf_printk("openssl uprobe/SSL entry fd: %d, version: %d\n", fd, ssl_version);
+        }
+    } else {
+        debug_bpf_printk("openssl uprobe/SSL entry on a QUIC object, metadata skipped\n");
     }
 
     const char *buf = openssl_untag_user_pointer((const void *)PT_REGS_PARM2(ctx));

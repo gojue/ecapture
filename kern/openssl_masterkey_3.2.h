@@ -19,9 +19,8 @@
 // https://wiki.openssl.org/index.php/TLS1.3
 // Only OpenSSL >= 1.1.1 supports TLS 1.3
 
-#define SSL_TYPE_SSL_CONNECTION 0
-#define SSL_TYPE_QUIC_CONNECTION 1
-#define SSL_TYPE_QUIC_XSO 2
+// SSL_TYPE_* and openssl_resolve_tls_connection() come from openssl.h, which
+// every OpenSSL >= 3.2 asset includes before this header.
 
 /***********************************************************
  * BPF probe function (OpenSSL 3.2+)
@@ -44,13 +43,16 @@ int probe_ssl_master_key(struct pt_regs *ctx) {
         debug_bpf_printk("mastersecret is null\n");
         return 0;
     }
-    // TODO: check ssl->type, see ssl/ssl_local.h SSL_CONNECTION_FROM_SSL_int macro
-    int type = 0;
-    if (type == SSL_TYPE_QUIC_CONNECTION) {
-        // Reget the address of the ssl->tls as the address of the SSL_CONNECTION
-        debug_bpf_printk("unsupported type: SSL_CONNECTION, coming soon.\n");
+    // QUIC connection and stream objects are not SSL_CONNECTIONs: their TLS
+    // state (and so the secrets) lives in the inner connection reached via
+    // qc->tls (and xso->conn first for streams). Resolve it before applying
+    // any SSL_CONNECTION_ST_* offset; unsupported object types are skipped.
+    void *tls_st_ptr = openssl_resolve_tls_connection(ssl_st_ptr);
+    if (tls_st_ptr == NULL) {
+        debug_bpf_printk("openssl masterKey: SSL object has no reachable SSL_CONNECTION, skipped\n");
         return 0;
     }
+    ssl_st_ptr = tls_st_ptr;
 
     // Get SSL->version pointer
     u64 *ssl_version_ptr = (u64 *)(ssl_st_ptr + SSL_CONNECTION_ST_VERSION);

@@ -29,7 +29,8 @@
     X(bio_st, num)                                  \
     X(bio_st, method)                               \
     X(bio_method_st, type)                          \
-    X(quic_conn_st, tls)
+    X(quic_conn_st, tls)                            \
+    X(quic_xso_st, conn)
 
 void toUpper(char *s) {
     int i = 0;
