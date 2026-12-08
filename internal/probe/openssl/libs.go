@@ -59,6 +59,7 @@ const (
 	LinuxDefaultFilename320 = "linux_default_3_2"
 	LinuxDefaultFilename330 = "linux_default_3_3"
 	LinuxdDfaultFilename340 = "linux_default_3_4"
+	LinuxDefaultFilename40  = "linux_default_4_0"
 	AndroidDefaultFilename  = "android_default"
 
 	OpenSslVersionLen = 30 // openssl version string length
@@ -83,7 +84,7 @@ const (
 	MaxSupportedOpenSSL34Version  = 7 // openssl 3.4.1 ~ 3.4.7
 	SupportedOpenSSL35Version0    = 8 // openssl 3.5.0 ~ 3.5.8
 	SupportedOpenSSL36Version0    = 4 // openssl 3.6.0 ~ 3.6.4
-	SupportedOpenSSL40Version0    = 2 // openssl 4.0.0 ~ 4.0.2
+	SupportedOpenSSL40Version0    = 3 // openssl 4.0.0 ~ 4.0.3
 )
 
 var (
@@ -94,83 +95,70 @@ var (
 	OpensslNoticeUsedDefault           = "If you want to use the specific version, please set the sslVersion parameter with %s, or use \"ecapture tls --help\" for more help."
 )
 
-// isVersionLessOrEqual 比较两个版本号字符串，返回 v1 <= v2
-func isVersionLessOrEqual(v1, v2 string) bool {
-	// 提取版本号部分，去掉 "openssl " 前缀
-	version1 := strings.TrimPrefix(v1, "openssl ")
-	version2 := strings.TrimPrefix(v2, "openssl ")
-
-	// 按点分割版本号
-	parts1 := strings.Split(version1, ".")
-	parts2 := strings.Split(version2, ".")
-
-	// 比较每个部分
-	maxLen := len(parts1)
-	if len(parts2) > maxLen {
-		maxLen = len(parts2)
-	}
-
-	for i := 0; i < maxLen; i++ {
-		var p1Str, p2Str string
-		if i < len(parts1) {
-			p1Str = parts1[i]
-		} else {
-			p1Str = "0"
-		}
-		if i < len(parts2) {
-			p2Str = parts2[i]
-		} else {
-			p2Str = "0"
-		}
-
-		// 分别提取数字和字母部分
-		num1, suffix1 := extractVersionPart(p1Str)
-		num2, suffix2 := extractVersionPart(p2Str)
-
-		// 先比较数字部分
-		if num1 < num2 {
-			return true
-		}
-		if num1 > num2 {
-			return false
-		}
-
-		// 数字相等时比较字母后缀
-		if suffix1 < suffix2 {
-			return true
-		}
-		if suffix1 > suffix2 {
-			return false
-		}
-	}
-
-	return true // 相等时返回 true
+// opensslVersion is a parsed "openssl MAJOR.MINOR.PATCH[suffix]" version.
+type opensslVersion struct {
+	major, minor, patch int
+	suffix              string
 }
 
-// extractVersionPart 从版本号部分中提取数字和字母后缀
-func extractVersionPart(s string) (int, string) {
-	var numStr strings.Builder
-	var suffix string
-
-	// 提取开头的数字部分
-	i := 0
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		numStr.WriteByte(s[i])
-		i++
+// parseOpenSSLVersion parses keys such as "openssl 1.1.1j" or "openssl 3.0.12".
+// Non-OpenSSL keys (boringssl, default names) and malformed input return false.
+func parseOpenSSLVersion(key string) (opensslVersion, bool) {
+	var v opensslVersion
+	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(key)), "openssl ")
+	if !ok {
+		return opensslVersion{}, false
 	}
-
-	// 剩余部分作为后缀
-	if i < len(s) {
-		suffix = s[i:]
+	parts := strings.Split(rest, ".")
+	if len(parts) != 3 {
+		return opensslVersion{}, false
 	}
-
-	num := 0
-	if numStr.Len() > 0 {
-		// 忽略转换错误，因为我们已经确保了是数字
-		num, _ = strconv.Atoi(numStr.String())
+	nums := [3]int{}
+	for i, p := range parts {
+		j := 0
+		for j < len(p) && p[j] >= '0' && p[j] <= '9' {
+			j++
+		}
+		if j == 0 || j > 6 {
+			return opensslVersion{}, false
+		}
+		n, err := strconv.Atoi(p[:j])
+		if err != nil {
+			return opensslVersion{}, false
+		}
+		nums[i] = n
+		if j < len(p) {
+			// only the patch component may carry a letter suffix (1.1.1j)
+			if i != 2 {
+				return opensslVersion{}, false
+			}
+			v.suffix = p[j:]
+			for _, r := range v.suffix {
+				if r < 'a' || r > 'z' {
+					return opensslVersion{}, false
+				}
+			}
+		}
 	}
+	v.major, v.minor, v.patch = nums[0], nums[1], nums[2]
+	return v, true
+}
 
-	return num, suffix
+// less reports whether a is an older version than b (numeric, then suffix).
+func (a opensslVersion) less(b opensslVersion) bool {
+	if a.major != b.major {
+		return a.major < b.major
+	}
+	if a.minor != b.minor {
+		return a.minor < b.minor
+	}
+	if a.patch != b.patch {
+		return a.patch < b.patch
+	}
+	if len(a.suffix) != len(b.suffix) {
+		return len(a.suffix) < len(b.suffix) // 1.1.1z < 1.1.1za
+	}
+	return a.suffix < b.suffix
 }
 
 var sslVersionBpfMap map[string]string // bpf map key: ssl version, value: bpf map key
@@ -297,11 +285,15 @@ func init() {
 		sslVersionBpfMap[fmt.Sprintf("openssl 3.6.%d", ch)] = "openssl_3_5_0_kern.o"
 	}
 
-	// openssl 4.0.0 ~ 4.0.1
+	// openssl 4.0.0 ~ 4.0.3
 	for ch := 0; ch <= SupportedOpenSSL40Version0; ch++ {
 		// 2026-06-15 经确认， 4.0.0 ~ 4.0.1 的 偏移地址跟 3.5.0 是一样的，所以 4.0.0 也使用 openssl_3_5_0_kern.o 的偏移地址
+		// 4.0.3 shares the 3.5.0 offsets as well (utils/openssl_offset_4.0.sh).
 		sslVersionBpfMap[fmt.Sprintf("openssl 4.0.%d", ch)] = "openssl_3_5_0_kern.o"
 	}
+
+	// Fallback default for libssl.so.4 when the version string cannot be detected.
+	sslVersionBpfMap[LinuxDefaultFilename40] = "openssl_3_5_0_kern.o"
 
 	// openssl 1.1.0a - 1.1.0l
 	for ch := 'a'; ch <= MaxSupportedOpenSSL110Version; ch++ {
