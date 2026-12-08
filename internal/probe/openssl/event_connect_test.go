@@ -269,6 +269,7 @@ func TestConnectionMetadataEnrichesTLSOutput(t *testing.T) {
 
 func TestConnectionCacheDestroyAndReuse(t *testing.T) {
 	var cache connectionCache
+	defer cache.Close()
 	first := &ConnDataEvent{connDataEvent: connDataEvent{
 		Pid: 42, Fd: 5, Sock: 100, Family: unix.AF_INET,
 	}, Tuple: "first"}

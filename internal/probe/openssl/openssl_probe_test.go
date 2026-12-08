@@ -144,6 +144,39 @@ func TestProbe_Close(t *testing.T) {
 	}
 }
 
+// Close must stop the connection cache sweeper on both the initialized and
+// the uninitialized (no logger) paths, so no goroutine outlives the probe.
+func TestProbe_CloseStopsConnectionSweeper(t *testing.T) {
+	for _, initialize := range []bool{false, true} {
+		probe, err := NewProbe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if initialize {
+			cfg := config.NewBaseConfig()
+			cfg.SetRuntimeOutput(&outputpipeline.RuntimeDependencies{SuppressDefaultText: true})
+			if err := probe.BaseProbe.Initialize(context.Background(), cfg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		probe.connections.observe(connEvent(1, 3, 10))
+		probe.connections.mu.RLock()
+		done := probe.connections.sweeperDone
+		probe.connections.mu.RUnlock()
+		if done == nil {
+			t.Fatal("sweeper not started")
+		}
+		if err := probe.Close(); err != nil {
+			t.Fatalf("Close() (initialized=%t): %v", initialize, err)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatalf("sweeper still running after Close (initialized=%t)", initialize)
+		}
+	}
+}
+
 // Exercise the real manager with generated assets, but fail constant editing
 // before any BPF syscall. A manager can exist without an initialized collection;
 // closing the probe must still release its other resources without panicking.

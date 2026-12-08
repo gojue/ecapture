@@ -220,7 +220,9 @@ func (p *Probe) Events() []*ebpf.Map {
 // Close releases all probe resources.
 func (p *Probe) Close() error {
 	if p.Logger() == nil {
-		return p.BaseProbe.Close()
+		err := p.BaseProbe.Close()
+		p.connections.Close()
+		return err
 	}
 	p.Logger().Debug().Msg("Closing OpenSSL probe")
 
@@ -239,6 +241,9 @@ func (p *Probe) Close() error {
 	}
 	p.Logger().Debug().Msg("Calling BaseProbe.Close()")
 	err := p.BaseProbe.Close()
+	// BaseProbe.Close joins the perf readers, so no observe can race the
+	// sweeper shutdown.
+	p.connections.Close()
 	p.Logger().Debug().Msg("OpenSSL probe closed")
 	return err
 }
