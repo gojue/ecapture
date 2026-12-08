@@ -15,7 +15,6 @@
 package handlers
 
 import (
-	"bytes"
 	"crypto"
 	stderrors "errors"
 	"fmt"
@@ -347,7 +346,8 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 	var length int
 	var transcript crypto.Hash
 	switch uint16(event.GetCipherId() & 0x0000FFFF) {
-	case hkdf.TlsAes128GcmSha256, hkdf.TlsChacha20Poly1305Sha256:
+	case hkdf.TlsAes128GcmSha256, hkdf.TlsChacha20Poly1305Sha256,
+		hkdf.TlsAes128CcmSha256, hkdf.TlsAes128Ccm8Sha256:
 		length = 32
 		transcript = crypto.SHA256
 	case hkdf.TlsAes256GcmSha384:
@@ -357,11 +357,11 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 		// BoringSSL master-secret events carry the TLS 1.3 hash length in this slot
 		// (mastersecret_bssl_t.hash_len, decoded into CipherId), not a cipher id. Real
 		// TLS 1.3 cipher ids are >= 0x1301. Only the supported hash lengths are valid
-		// here; otherwise the secret's fixed-buffer zero padding is trimmed below.
+		// here; otherwise the length is inferred from the secrets' padding below.
 		if n := int(event.GetCipherId()); n == 32 || n == 48 {
 			length = n
 		}
-		// transcript stays 0: the handshake-secret HKDF branch above stays skipped.
+		// transcript stays 0: the handshake-secret HKDF branch below stays skipped.
 	}
 
 	// Write each TLS 1.3 secret type if available
@@ -378,22 +378,24 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 		secrets[hkdf.KeyLogLabelServerHandshake] = hkdf.ExpandLabel(event.GetHandshakeSecret()[:length], hkdf.ServerHandshakeTrafficLabel, event.GetHandshakeTrafficHash()[:length], length, transcript)
 	}
 
+	if length == 0 {
+		// The cipher id is unknown or unavailable (e.g. 0). Do not trim trailing
+		// zero bytes: a real secret may legitimately end in 0x00, and a shortened
+		// secret is useless to Wireshark. Infer the hash length instead.
+		if length = inferTLS13SecretLength(secrets); length == 0 {
+			return nil
+		}
+	}
+
 	for label, data := range secrets {
 		if len(data) == 0 || isZeroBytes(data) {
 			continue // Skip empty or zero secrets
 		}
 
-		if length == 0 {
-			data = bytes.TrimRight(data, "\x00")
-			if len(data) == 0 {
-				continue
-			}
-		} else {
-			if length > len(data) {
-				continue
-			}
-			data = data[:length]
+		if length > len(data) {
+			continue
 		}
+		data = data[:length]
 
 		// Use label+client_random as dedup key
 		dedupKey := fmt.Sprintf("%s_%s", label, clientRandomHex)
@@ -432,6 +434,23 @@ func (h *KeylogHandler) Close() error {
 	}
 	h.closeErr = stderrors.Join(h.writer.Flush(), h.writer.Close())
 	return h.closeErr
+}
+
+// inferTLS13SecretLength returns the TLS 1.3 secret length (32 for SHA-256, 48
+// for SHA-384) of secrets copied into zero-padded EVP_MAX_MD_SIZE buffers when the
+// cipher suite is not known. It returns 0 when a secret has non-zero bytes past 48,
+// which no TLS 1.3 cipher suite produces; the event is then not trusted.
+func inferTLS13SecretLength(secrets map[string][]byte) int {
+	length := 32
+	for _, data := range secrets {
+		if len(data) > 48 && !isZeroBytes(data[48:]) {
+			return 0
+		}
+		if len(data) > 32 && !isZeroBytes(data[32:]) {
+			length = 48
+		}
+	}
+	return length
 }
 
 // isZeroBytes checks if a byte slice contains only zeros.

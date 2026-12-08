@@ -16,6 +16,7 @@ package handlers
 
 import (
 	"bytes"
+	"crypto"
 	"fmt"
 	"regexp"
 	"strings"
@@ -612,5 +613,139 @@ func TestKeylogHandler_TLS13_TrimUnknownCipherLengthPadding(t *testing.T) {
 	want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, secret[:32])
 	if out := writer.String(); out != want {
 		t.Fatalf("keylog output = %q, want 32-byte secret %q", out, want)
+	}
+}
+
+func TestKeylogHandlerTLS13CCMCiphers(t *testing.T) {
+	for _, cipher := range []uint32{uint32(hkdf.TlsAes128CcmSha256), uint32(hkdf.TlsAes128Ccm8Sha256)} {
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
+
+		clientRandom := bytes.Repeat([]byte{0xaa}, Ssl3RandomSize)
+		hsSecret := bytes.Repeat([]byte{0x11}, EvpMaxMdSize)
+		hsHash := bytes.Repeat([]byte{0x22}, EvpMaxMdSize)
+		app := bytes.Repeat([]byte{0x33}, EvpMaxMdSize)
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           clientRandom,
+			cipherId:               0x03000000 | cipher, // as reported by OpenSSL
+			handshakeSecret:        hsSecret,
+			handshakeTrafficHash:   hsHash,
+			clientAppTrafficSecret: app,
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", cipher, err)
+		}
+		out := writer.String()
+		wantC := hkdf.ExpandLabel(hsSecret[:32], hkdf.ClientHandshakeTrafficLabel, hsHash[:32], 32, crypto.SHA256)
+		wantS := hkdf.ExpandLabel(hsSecret[:32], hkdf.ServerHandshakeTrafficLabel, hsHash[:32], 32, crypto.SHA256)
+		for _, want := range []string{
+			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientHandshake, clientRandom, wantC),
+			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelServerHandshake, clientRandom, wantS),
+			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, app[:32]),
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("cipher %#x: output missing %q in %q", cipher, want, out)
+			}
+		}
+	}
+}
+
+// TestKeylogHandlerTLS13SecretEndingInZeroNotTruncated is the regression test for
+// trimming trailing zero bytes off secrets whose length was not taken from the
+// cipher suite: a 0x00 last byte is part of the secret, not padding.
+func TestKeylogHandlerTLS13SecretEndingInZeroNotTruncated(t *testing.T) {
+	for _, tc := range []struct {
+		cipher uint32
+		length int
+	}{
+		{uint32(hkdf.TlsAes128GcmSha256), 32},
+		{uint32(hkdf.TlsAes128CcmSha256), 32},
+		{uint32(hkdf.TlsAes128Ccm8Sha256), 32},
+		{32, 32}, // BoringSSL hash_len
+		{0, 32},  // cipher id unavailable: length inferred
+		{0, 48},
+	} {
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
+
+		clientRandom := bytes.Repeat([]byte{2}, Ssl3RandomSize)
+		secret := make([]byte, EvpMaxMdSize)
+		for i := range secret[:tc.length-1] {
+			secret[i] = byte(i + 1)
+		}
+		secret[tc.length-1] = 0x00 // last byte of the secret is legitimately zero
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           clientRandom,
+			cipherId:               tc.cipher,
+			clientAppTrafficSecret: secret,
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", tc.cipher, err)
+		}
+		want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, secret[:tc.length])
+		if out := writer.String(); out != want {
+			t.Errorf("cipher %#x len %d: output = %q, want %q", tc.cipher, tc.length, out, want)
+		}
+	}
+}
+
+// TestKeylogHandlerTLS13UnknownCipherInfersSHA384 checks that, without a usable
+// cipher id, one SHA-384 secret makes every secret of the event 48 bytes long.
+func TestKeylogHandlerTLS13UnknownCipherInfersSHA384(t *testing.T) {
+	writer := newMockKeylogWriter()
+	handler := NewKeylogHandler(writer)
+
+	clientRandom := bytes.Repeat([]byte{3}, Ssl3RandomSize)
+	client := make([]byte, EvpMaxMdSize)
+	server := make([]byte, EvpMaxMdSize)
+	for i := 0; i < 48; i++ {
+		client[i] = byte(i + 1)
+	}
+	for i := 0; i < 40; i++ { // bytes 40..47 of this 48-byte secret happen to be zero
+		server[i] = byte(i + 100)
+	}
+	event := &mockMasterSecretEvent{
+		version:                0x0304,
+		clientRandom:           clientRandom,
+		cipherId:               0,
+		clientAppTrafficSecret: client,
+		serverAppTrafficSecret: server,
+	}
+	if err := handler.Handle(event); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	out := writer.String()
+	for _, want := range []string{
+		fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, client[:48]),
+		fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelServerTraffic, clientRandom, server[:48]),
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q in %q", want, out)
+		}
+	}
+}
+
+// TestKeylogHandlerTLS13UnknownCipherUnpaddedSecretEmitsNothing checks that an
+// event with an unknown cipher id and data past 48 bytes (no TLS 1.3 secret is
+// that long) is dropped instead of being written with a guessed length.
+func TestKeylogHandlerTLS13UnknownCipherUnpaddedSecretEmitsNothing(t *testing.T) {
+	writer := newMockKeylogWriter()
+	handler := NewKeylogHandler(writer)
+
+	for _, cipher := range []uint32{0, 0x1306, 31} {
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           bytes.Repeat([]byte{4}, Ssl3RandomSize),
+			cipherId:               cipher,
+			clientAppTrafficSecret: bytes.Repeat([]byte{0x55}, EvpMaxMdSize),
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", cipher, err)
+		}
+	}
+	if out := writer.String(); out != "" {
+		t.Fatalf("unpadded secret with unknown cipher must emit nothing, got %q", out)
 	}
 }
