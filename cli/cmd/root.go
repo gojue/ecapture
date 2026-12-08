@@ -321,6 +321,32 @@ func (g *probeGeneration) close() error {
 	return errors.Join(shutdownErrors...)
 }
 
+// closeForReload closes the active generation before a reload switch. A
+// cleanup error of that generation alone (probe Stop/Close, per-generation
+// stream subscribers) is logged and the reload continues: the generation has
+// already been cancelled and closed, and the candidate still has to start. A
+// terminal failure of the generation or of a process-lifetime output still
+// ends the run, as it would without a reload.
+func closeForReload(active *probeGeneration, outputFailures <-chan error, logger *zerolog.Logger) error {
+	if active == nil {
+		return nil
+	}
+	err := active.close()
+	select {
+	case outputErr := <-outputFailures:
+		return errors.Join(outputErr, err)
+	default:
+	}
+	if err == nil {
+		return nil
+	}
+	if active.failed || active.failure() != nil || captureerrors.IsPipelineError(err) {
+		return err
+	}
+	logger.Error().Err(err).Msg("previous generation reported errors while closing; continuing with reload")
+	return nil
+}
+
 func prepareReloadConfig(
 	current domain.Configuration,
 	update *http.ConfigUpdate,
@@ -552,7 +578,7 @@ func runProbe(probeType factory.ProbeType, probeConfig domain.Configuration) (ru
 
 			logger.Warn().Msg("========== Reload accepted for switching; the probe will restart. ==========")
 			previousConfig := probeConfig
-			if err = active.close(); err != nil {
+			if err = closeForReload(active, outputs.failures, logger); err != nil {
 				update.Complete(err)
 				return err
 			}
