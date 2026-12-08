@@ -222,3 +222,90 @@ func TestPacketProcessABIAndClone(t *testing.T) {
 		}
 	}
 }
+
+func encodeGnuTLSDataSample(t testing.TB, payload []byte, dataLen int32) []byte {
+	t.Helper()
+	var data [MaxDataSize]byte
+	copy(data[:], payload)
+	var comm [TaskCommLen]byte
+	copy(comm[:], "gnutls-cli")
+	var buf bytes.Buffer
+	for _, field := range []any{
+		int64(DataTypeRead), uint64(77), uint32(10), uint32(11), data, dataLen, comm,
+	} {
+		if err := binary.Write(&buf, binary.LittleEndian, field); err != nil {
+			t.Fatalf("binary.Write(%T): %v", field, err)
+		}
+	}
+	if buf.Len() != tlsDataEventSize {
+		t.Fatalf("encoded sample = %d bytes, want %d", buf.Len(), tlsDataEventSize)
+	}
+	return buf.Bytes()
+}
+
+func TestGnuTLSDataEventDecodeAcceptsTrailingPadding(t *testing.T) {
+	payload := []byte("HTTP/1.1 200 OK\r\n")
+	sample := append(encodeGnuTLSDataSample(t, payload, int32(len(payload))), make([]byte, 8)...)
+
+	event, err := (&gnutlsEventDecoder{}).Decode(nil, sample)
+	if err != nil {
+		t.Fatalf("Decode() error = %v", err)
+	}
+	got := event.(*Event)
+	if !bytes.Equal(got.GetData(), payload) {
+		t.Fatalf("GetData() = %q, want %q", got.GetData(), payload)
+	}
+	if got.DataType != DataTypeRead || got.Timestamp != 77 || got.Pid != 10 || got.Tid != 11 || got.GetComm() != "gnutls-cli" {
+		t.Fatalf("header = (%d, %d, %d, %d, %q)", got.DataType, got.Timestamp, got.Pid, got.Tid, got.GetComm())
+	}
+}
+
+func TestGnuTLSDataEventDecodeRejectsShort(t *testing.T) {
+	sample := encodeGnuTLSDataSample(t, []byte("x"), 1)
+	for _, n := range []int{0, offDataLen, tlsDataEventSize - 1} {
+		if err := (&Event{}).DecodeFromBytes(sample[:n]); err == nil {
+			t.Fatalf("DecodeFromBytes(%d bytes) succeeded, want error", n)
+		}
+	}
+}
+
+func TestGnuTLSDataEventDecodeRejectsDataLenOutOfRange(t *testing.T) {
+	for _, dataLen := range []int32{-1, MaxDataSize + 1} {
+		if err := (&Event{}).DecodeFromBytes(encodeGnuTLSDataSample(t, nil, dataLen)); err == nil {
+			t.Fatalf("DecodeFromBytes(DataLen=%d) succeeded, want error", dataLen)
+		}
+	}
+}
+
+func TestGnuTLSDataEventDecodeRoundTripSmallPayload(t *testing.T) {
+	// Wire bytes after DataLen are non-zero garbage; they must not leak.
+	sample := encodeGnuTLSDataSample(t, bytes.Repeat([]byte{0xee}, MaxDataSize), 4)
+	copy(sample[offData:], "ABCD")
+
+	event := &Event{}
+	fillBytes(event.Data[:], 0x55) // stale content from a reused struct
+	if err := event.DecodeFromBytes(sample); err != nil {
+		t.Fatalf("DecodeFromBytes() error = %v", err)
+	}
+	if string(event.GetData()) != "ABCD" {
+		t.Fatalf("GetData() = %q, want ABCD", event.GetData())
+	}
+	for i := 4; i < MaxDataSize; i++ {
+		if event.Data[i] != 0 {
+			t.Fatalf("Data[%d] = %#x, want 0", i, event.Data[i])
+		}
+	}
+}
+
+func BenchmarkTLSDataEventDecode(b *testing.B) {
+	sample := encodeGnuTLSDataSample(b, bytes.Repeat([]byte{'a'}, MaxDataSize), MaxDataSize)
+	decoder := &gnutlsEventDecoder{}
+	b.ReportAllocs()
+	b.SetBytes(MaxDataSize)
+	b.ResetTimer()
+	for range b.N {
+		if _, err := decoder.Decode(nil, sample); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

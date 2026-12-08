@@ -458,3 +458,90 @@ func TestEvent_StringHexMonotonicTimestamp(t *testing.T) {
 		t.Fatalf("monotonic timestamp rendered outside current wall time: %s", prefix)
 	}
 }
+
+// encodeTLSDataSample serializes struct ssl_data_event_t field by field with
+// binary.Write, independently of the decoder's offset constants.
+func encodeTLSDataSample(t *testing.T, payload []byte, dataLen int32) []byte {
+	t.Helper()
+	var data [MaxDataSize]byte
+	copy(data[:], payload)
+	var comm [TaskCommLen]byte
+	copy(comm[:], "curl")
+	var buf bytes.Buffer
+	for _, field := range []any{
+		int64(DataTypeRead), uint64(42), uint32(1234), uint32(5678),
+		data, dataLen, comm, uint32(9), int32(Tls13Version), uint32(3),
+	} {
+		if err := binary.Write(&buf, binary.LittleEndian, field); err != nil {
+			t.Fatalf("binary.Write(%T): %v", field, err)
+		}
+	}
+	if buf.Len() != tlsDataEventSize {
+		t.Fatalf("encoded sample = %d bytes, want %d", buf.Len(), tlsDataEventSize)
+	}
+	return buf.Bytes()
+}
+
+func TestTLSDataEventDecodeAcceptsTrailingPadding(t *testing.T) {
+	payload := []byte("HTTP/1.1 200 OK\r\n")
+	sample := append(encodeTLSDataSample(t, payload, int32(len(payload))), make([]byte, 8)...)
+
+	event, err := (&tlsEventDecoder{}).Decode(nil, sample)
+	if err != nil {
+		t.Fatalf("Decode() error = %v", err)
+	}
+	got := event.(*Event)
+	if !bytes.Equal(got.GetData(), payload) {
+		t.Fatalf("GetData() = %q, want %q", got.GetData(), payload)
+	}
+	if got.DataType != DataTypeRead || got.Timestamp != 42 || got.Pid != 1234 || got.Tid != 5678 {
+		t.Fatalf("header = (%d, %d, %d, %d)", got.DataType, got.Timestamp, got.Pid, got.Tid)
+	}
+	if got.GetComm() != "curl" || got.Fd != 9 || got.Version != Tls13Version || got.BioType != 3 {
+		t.Fatalf("trailer = (%q, %d, %d, %d)", got.GetComm(), got.Fd, got.Version, got.BioType)
+	}
+}
+
+func TestTLSDataEventDecodeRejectsShort(t *testing.T) {
+	sample := encodeTLSDataSample(t, []byte("x"), 1)
+	for _, n := range []int{0, offDataLen, tlsDataEventSize - 1} {
+		if err := (&Event{}).DecodeFromBytes(sample[:n]); err == nil {
+			t.Fatalf("DecodeFromBytes(%d bytes) succeeded, want error", n)
+		}
+	}
+}
+
+func TestTLSDataEventDecodeRejectsDataLenOutOfRange(t *testing.T) {
+	for _, dataLen := range []int32{-1, MaxDataSize + 1} {
+		sample := encodeTLSDataSample(t, nil, dataLen)
+		if err := (&Event{}).DecodeFromBytes(sample); err == nil {
+			t.Fatalf("DecodeFromBytes(DataLen=%d) succeeded, want error", dataLen)
+		}
+	}
+	if err := (&Event{}).DecodeFromBytes(encodeTLSDataSample(t, nil, MaxDataSize)); err != nil {
+		t.Fatalf("DecodeFromBytes(DataLen=MaxDataSize) error = %v", err)
+	}
+}
+
+func TestTLSDataEventDecodeRoundTripSmallPayload(t *testing.T) {
+	// Bytes after DataLen in the wire buffer are non-zero garbage; they must
+	// not leak into Event.Data.
+	sample := encodeTLSDataSample(t, bytes.Repeat([]byte{0xee}, MaxDataSize), 4)
+	copy(sample[offData:], "ABCD")
+
+	event := &Event{}
+	for i := range event.Data {
+		event.Data[i] = 0x55 // stale content from a reused struct
+	}
+	if err := event.DecodeFromBytes(sample); err != nil {
+		t.Fatalf("DecodeFromBytes() error = %v", err)
+	}
+	if string(event.GetData()) != "ABCD" {
+		t.Fatalf("GetData() = %q, want ABCD", event.GetData())
+	}
+	for i := 4; i < MaxDataSize; i++ {
+		if event.Data[i] != 0 {
+			t.Fatalf("Data[%d] = %#x, want 0", i, event.Data[i])
+		}
+	}
+}

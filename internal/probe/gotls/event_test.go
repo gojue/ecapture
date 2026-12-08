@@ -26,7 +26,7 @@ import (
 
 // buildEventBytes constructs a raw eBPF byte payload for GoTLSDataEvent.
 // Offsets match the C struct go_tls_event exactly.
-func buildEventBytes(t *testing.T,
+func buildEventBytes(t testing.TB,
 	timestamp uint64, pid, tid uint32, dataLen int32, eventType uint8,
 	fd uint32, srcIP [16]byte, srcPort uint16, dstIP [16]byte, dstPort uint16,
 	ipVersion uint8, comm [16]byte, payload []byte,
@@ -715,6 +715,117 @@ func TestPacketProcessABIAndClone(t *testing.T) {
 		binary.LittleEndian.PutUint32(sample[44:], 2)
 		if err := event.DecodeFromBytes(sample); err == nil {
 			t.Fatal("accepted unknown argv flag")
+		}
+	}
+}
+
+func TestGoTLSDataEventDecodeAcceptsTrailingPadding(t *testing.T) {
+	payload := []byte("GET / HTTP/1.1\r\n")
+	raw := buildEventBytes(t,
+		1000, 1, 2, int32(len(payload)), 1,
+		3, ipv4Bytes(10, 0, 0, 1), 443, ipv4Bytes(10, 0, 0, 2), 51000, 4,
+		commBytes("go-client"), payload,
+	)
+	raw = append(raw, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22)
+
+	var e GoTLSDataEvent
+	if err := e.DecodeFromBytes(raw); err != nil {
+		t.Fatalf("DecodeFromBytes error: %v", err)
+	}
+	if !bytes.Equal(e.GetData(), payload) {
+		t.Fatalf("GetData() = %q, want %q", e.GetData(), payload)
+	}
+	if e.BpfMonoNs != 1000 || e.Pid != 1 || e.Tid != 2 || e.EventType != 1 || e.Fd != 3 {
+		t.Fatalf("header = (%d, %d, %d, %d, %d)", e.BpfMonoNs, e.Pid, e.Tid, e.EventType, e.Fd)
+	}
+	if e.SrcIP != ipv4Bytes(10, 0, 0, 1) || e.SrcPort != 443 || e.DstIP != ipv4Bytes(10, 0, 0, 2) ||
+		e.DstPort != 51000 || e.IPVersion != 4 || commToString(e.Comm[:]) != "go-client" {
+		t.Fatalf("addressing = (%v:%d, %v:%d, v%d, %q)", e.SrcIP, e.SrcPort, e.DstIP, e.DstPort, e.IPVersion, e.Comm)
+	}
+}
+
+func TestGoTLSDataEventDecodeRejectsShort(t *testing.T) {
+	raw := buildEventBytes(t,
+		1000, 1, 2, 0, 0,
+		3, ipv4Bytes(1, 2, 3, 4), 80, ipv4Bytes(5, 6, 7, 8), 8080, 4,
+		commBytes("app"), nil,
+	)
+	if len(raw) != goTLSHeaderSize {
+		t.Fatalf("header = %d bytes, want %d", len(raw), goTLSHeaderSize)
+	}
+	for _, n := range []int{0, goTLSOffComm, goTLSHeaderSize - 1} {
+		var e GoTLSDataEvent
+		if err := e.DecodeFromBytes(raw[:n]); err == nil {
+			t.Fatalf("DecodeFromBytes(%d bytes) succeeded, want error", n)
+		}
+	}
+}
+
+func TestGoTLSDataEventDecodeRejectsDataLenOutOfRange(t *testing.T) {
+	// Larger than the payload cap even though the buffer holds that many bytes.
+	big := make([]byte, maxGoTLSPayload+1)
+	raw := buildEventBytes(t,
+		1000, 1, 2, int32(len(big)), 0,
+		3, ipv4Bytes(1, 2, 3, 4), 80, ipv4Bytes(5, 6, 7, 8), 8080, 4,
+		commBytes("app"), big,
+	)
+	var e GoTLSDataEvent
+	if err := e.DecodeFromBytes(raw); err == nil {
+		t.Fatal("DecodeFromBytes(DataLen > maxGoTLSPayload) succeeded, want error")
+	}
+
+	// A negative DataLen keeps the historical behaviour: no payload.
+	raw = buildEventBytes(t,
+		1000, 1, 2, -1, 0,
+		3, ipv4Bytes(1, 2, 3, 4), 80, ipv4Bytes(5, 6, 7, 8), 8080, 4,
+		commBytes("app"), []byte("garbage"),
+	)
+	e = GoTLSDataEvent{}
+	if err := e.DecodeFromBytes(raw); err != nil {
+		t.Fatalf("DecodeFromBytes(DataLen=-1) error = %v", err)
+	}
+	if e.DataLen != 0 || e.Data != nil {
+		t.Fatalf("negative DataLen decoded as (%d, %q), want (0, nil)", e.DataLen, e.Data)
+	}
+}
+
+func TestGoTLSDataEventDecodeRoundTripSmallPayload(t *testing.T) {
+	raw := buildEventBytes(t,
+		1000, 1, 2, 4, 0,
+		3, ipv4Bytes(1, 2, 3, 4), 80, ipv4Bytes(5, 6, 7, 8), 8080, 4,
+		commBytes("app"), bytes.Repeat([]byte{0xee}, 64),
+	)
+	copy(raw[goTLSHeaderSize:], "ABCD")
+
+	var e GoTLSDataEvent
+	if err := e.DecodeFromBytes(raw); err != nil {
+		t.Fatalf("DecodeFromBytes error: %v", err)
+	}
+	if string(e.Data) != "ABCD" || len(e.Data) != 4 {
+		t.Fatalf("Data = %q, want ABCD", e.Data)
+	}
+	// The decoded payload must not alias the perf sample buffer.
+	raw[goTLSHeaderSize] = 'Z'
+	if e.Data[0] != 'A' {
+		t.Fatal("Data aliases the input buffer")
+	}
+}
+
+func BenchmarkGoTLSDataEventDecode(b *testing.B) {
+	t := b
+	payload := bytes.Repeat([]byte{'a'}, maxGoTLSPayload)
+	raw := buildEventBytes(t,
+		1000, 1, 2, int32(len(payload)), 0,
+		3, ipv4Bytes(1, 2, 3, 4), 80, ipv4Bytes(5, 6, 7, 8), 8080, 4,
+		commBytes("app"), payload,
+	)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		var e GoTLSDataEvent
+		if err := e.DecodeFromBytes(raw); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

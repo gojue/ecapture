@@ -36,6 +36,17 @@ const (
 	// TaskCommLen is the maximum length of the process command name
 	// Must match TASK_COMM_LEN in kern/common.h
 	TaskCommLen = 16
+
+	// Wire offsets of struct ssl_data_event_t (kern/nspr_kern.c). The C enum
+	// occupies the low four bytes of an 8-byte slot (upper half is padding).
+	offType          = 0
+	offTs            = 8
+	offPid           = 16
+	offTid           = 20
+	offData          = 24
+	offDataLen       = offData + MaxDataSize
+	offComm          = offDataLen + 4
+	tlsDataEventSize = offComm + TaskCommLen // 16428
 )
 
 // TLSDataEvent represents a TLS data event from NSPR/NSS eBPF probe.
@@ -128,46 +139,30 @@ func (e *TLSDataEvent) IsWrite() bool {
 	return e.DataType == DataTypeWrite
 }
 
-// DecodeFromBytes implements domain.Event interface.
-// Reads fields in exact order matching the C struct layout.
+// DecodeFromBytes implements domain.Event interface. It decodes the fixed C
+// struct layout directly; trailing bytes beyond tlsDataEventSize (perf
+// alignment padding) are ignored. Only DataLen payload bytes are copied; the
+// rest of e.Data is zeroed.
 func (e *TLSDataEvent) DecodeFromBytes(data []byte) error {
-	buf := bytes.NewBuffer(data)
-
-	// Read DataType (int64 absorbs C's u32 type + 4-byte padding)
-	if err := binary.Read(buf, binary.LittleEndian, &e.DataType); err != nil {
-		return errors.NewEventDecodeError("nspr.DataType", err)
+	if len(data) < tlsDataEventSize {
+		return errors.NewEventDecodeError("nspr.TLSDataEvent",
+			fmt.Errorf("sample too short: got %d bytes, need %d", len(data), tlsDataEventSize))
+	}
+	le := binary.LittleEndian
+	dataLen := int32(le.Uint32(data[offDataLen:]))
+	if dataLen < 0 || dataLen > MaxDataSize {
+		return errors.NewEventDecodeError("nspr.DataLen",
+			fmt.Errorf("data length %d out of range [0, %d]", dataLen, MaxDataSize))
 	}
 
-	// Read Timestamp
-	if err := binary.Read(buf, binary.LittleEndian, &e.Timestamp); err != nil {
-		return errors.NewEventDecodeError("nspr.Timestamp", err)
-	}
-
-	// Read PID
-	if err := binary.Read(buf, binary.LittleEndian, &e.PID); err != nil {
-		return errors.NewEventDecodeError("nspr.PID", err)
-	}
-
-	// Read TID
-	if err := binary.Read(buf, binary.LittleEndian, &e.TID); err != nil {
-		return errors.NewEventDecodeError("nspr.TID", err)
-	}
-
-	// Read Data
-	if err := binary.Read(buf, binary.LittleEndian, &e.Data); err != nil {
-		return errors.NewEventDecodeError("nspr.Data", err)
-	}
-
-	// Read DataLen
-	if err := binary.Read(buf, binary.LittleEndian, &e.DataLen); err != nil {
-		return errors.NewEventDecodeError("nspr.DataLen", err)
-	}
-
-	// Read Comm
-	if err := binary.Read(buf, binary.LittleEndian, &e.Comm); err != nil {
-		return errors.NewEventDecodeError("nspr.Comm", err)
-	}
-
+	e.DataType = int64(le.Uint64(data[offType:]))
+	e.Timestamp = le.Uint64(data[offTs:])
+	e.PID = le.Uint32(data[offPid:])
+	e.TID = le.Uint32(data[offTid:])
+	n := copy(e.Data[:dataLen], data[offData:offData+int(dataLen)])
+	clear(e.Data[n:])
+	e.DataLen = dataLen
+	copy(e.Comm[:], data[offComm:offComm+TaskCommLen])
 	return nil
 }
 

@@ -15,7 +15,6 @@
 package gnutls
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -32,7 +31,16 @@ const (
 	MaxDataSize = 1024 * 16
 	TaskCommLen = 16
 
-	tlsDataEventSize = 8 + 8 + 4 + 4 + MaxDataSize + 4 + TaskCommLen
+	// Wire offsets of struct ssl_data_event_t (kern/gnutls.h). The C enum
+	// occupies the low four bytes of an 8-byte slot (upper half is padding).
+	offType          = 0
+	offTs            = 8
+	offPid           = 16
+	offTid           = 20
+	offData          = 24
+	offDataLen       = offData + MaxDataSize
+	offComm          = offDataLen + 4
+	tlsDataEventSize = offComm + TaskCommLen // 16428
 )
 
 // Event mirrors struct ssl_data_event_t in kern/gnutls.h. DataType is int64
@@ -48,30 +56,29 @@ type Event struct {
 	Comm      [TaskCommLen]byte `json:"comm"`
 }
 
+// DecodeFromBytes deserializes the event from raw eBPF data. Trailing bytes
+// beyond tlsDataEventSize (perf alignment padding) are ignored. Only DataLen
+// payload bytes are copied; the rest of e.Data is zeroed.
 func (e *Event) DecodeFromBytes(data []byte) error {
 	if len(data) < tlsDataEventSize {
 		return errors.New(errors.ErrCodeEventDecode,
 			fmt.Sprintf("gnutls data event too short: got %d, need %d", len(data), tlsDataEventSize))
 	}
+	le := binary.LittleEndian
+	dataLen := int32(le.Uint32(data[offDataLen:]))
+	if dataLen < 0 || dataLen > MaxDataSize {
+		return errors.NewEventDecodeError("gnutls.DataLen",
+			fmt.Errorf("data length %d out of range [0, %d]", dataLen, MaxDataSize))
+	}
 
-	buf := bytes.NewReader(data)
-	fields := []struct {
-		name  string
-		value any
-	}{
-		{"DataType", &e.DataType},
-		{"Timestamp", &e.Timestamp},
-		{"Pid", &e.Pid},
-		{"Tid", &e.Tid},
-		{"Data", &e.Data},
-		{"DataLen", &e.DataLen},
-		{"Comm", &e.Comm},
-	}
-	for _, field := range fields {
-		if err := binary.Read(buf, binary.LittleEndian, field.value); err != nil {
-			return errors.NewEventDecodeError("gnutls."+field.name, err)
-		}
-	}
+	e.DataType = int64(le.Uint64(data[offType:]))
+	e.Timestamp = le.Uint64(data[offTs:])
+	e.Pid = le.Uint32(data[offPid:])
+	e.Tid = le.Uint32(data[offTid:])
+	n := copy(e.Data[:dataLen], data[offData:offData+int(dataLen)])
+	clear(e.Data[n:])
+	e.DataLen = dataLen
+	copy(e.Comm[:], data[offComm:offComm+TaskCommLen])
 	return nil
 }
 

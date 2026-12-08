@@ -15,7 +15,6 @@
 package gotls
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -28,6 +27,24 @@ import (
 const (
 	maxGoTLSPayload = 16 * 1024
 	DefaultTuple    = "0.0.0.0:0-0.0.0.0:0"
+
+	// Wire offsets of struct go_tls_event (see GoTLSDataEvent).
+	goTLSOffTs        = 0
+	goTLSOffPid       = 8
+	goTLSOffTid       = 12
+	goTLSOffDataLen   = 16
+	goTLSOffEventType = 20
+	goTLSOffPad       = 21
+	goTLSOffFd        = 24
+	goTLSOffSrcIP     = 28
+	goTLSOffSrcPort   = 44
+	goTLSOffPad2      = 46
+	goTLSOffDstIP     = 48
+	goTLSOffDstPort   = 64
+	goTLSOffIPVersion = 66
+	goTLSOffPad3      = 67
+	goTLSOffComm      = 68
+	goTLSHeaderSize   = 84
 )
 
 // GoTLSDataEvent represents a TLS data read/write event from GoTLS
@@ -73,60 +90,34 @@ type GoTLSDataEvent struct {
 	Tuple     string   `json:"tuple"`
 }
 
-// DecodeFromBytes deserializes the event from raw eBPF data.
+// DecodeFromBytes deserializes the event from raw eBPF data: a fixed 84-byte
+// header followed by DataLen payload bytes. Trailing bytes beyond the payload
+// (perf alignment padding) are ignored.
 func (e *GoTLSDataEvent) DecodeFromBytes(data []byte) error {
-	buf := bytes.NewBuffer(data)
-
-	// Read fields in order matching the eBPF structure
-	if err := binary.Read(buf, binary.LittleEndian, &e.Timestamp); err != nil {
-		return errors.NewEventDecodeError("gotls.Timestamp", err)
+	if len(data) < goTLSHeaderSize {
+		return errors.NewEventDecodeError("gotls.header",
+			fmt.Errorf("sample too short: got %d bytes, need %d", len(data), goTLSHeaderSize))
 	}
+	le := binary.LittleEndian
+	e.Timestamp = le.Uint64(data[goTLSOffTs:])
 	e.BpfMonoNs = e.Timestamp
-	if err := binary.Read(buf, binary.LittleEndian, &e.Pid); err != nil {
-		return errors.NewEventDecodeError("gotls.Pid", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Tid); err != nil {
-		return errors.NewEventDecodeError("gotls.Tid", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.DataLen); err != nil {
-		return errors.NewEventDecodeError("gotls.DataLen", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.EventType); err != nil {
-		return errors.NewEventDecodeError("gotls.EventType", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.pad); err != nil {
-		return errors.NewEventDecodeError("gotls.pad", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Fd); err != nil {
-		return errors.NewEventDecodeError("gotls.Fd", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.SrcIP); err != nil {
-		return errors.NewEventDecodeError("gotls.SrcIP", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.SrcPort); err != nil {
-		return errors.NewEventDecodeError("gotls.SrcPort", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.pad2); err != nil {
-		return errors.NewEventDecodeError("gotls.pad2", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.DstIP); err != nil {
-		return errors.NewEventDecodeError("gotls.DstIP", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.DstPort); err != nil {
-		return errors.NewEventDecodeError("gotls.DstPort", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.IPVersion); err != nil {
-		return errors.NewEventDecodeError("gotls.IPVersion", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.pad3); err != nil {
-		return errors.NewEventDecodeError("gotls.pad3", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Comm); err != nil {
-		return errors.NewEventDecodeError("gotls.Comm", err)
-	}
+	e.Pid = le.Uint32(data[goTLSOffPid:])
+	e.Tid = le.Uint32(data[goTLSOffTid:])
+	e.DataLen = int32(le.Uint32(data[goTLSOffDataLen:]))
+	e.EventType = data[goTLSOffEventType]
+	copy(e.pad[:], data[goTLSOffPad:goTLSOffFd])
+	e.Fd = le.Uint32(data[goTLSOffFd:])
+	copy(e.SrcIP[:], data[goTLSOffSrcIP:goTLSOffSrcPort])
+	e.SrcPort = le.Uint16(data[goTLSOffSrcPort:])
+	copy(e.pad2[:], data[goTLSOffPad2:goTLSOffDstIP])
+	copy(e.DstIP[:], data[goTLSOffDstIP:goTLSOffDstPort])
+	e.DstPort = le.Uint16(data[goTLSOffDstPort:])
+	e.IPVersion = data[goTLSOffIPVersion]
+	e.pad3 = data[goTLSOffPad3]
+	copy(e.Comm[:], data[goTLSOffComm:goTLSHeaderSize])
 
 	if e.DataLen > 0 {
-		remaining := buf.Len()
+		remaining := len(data) - goTLSHeaderSize
 		if uint64(remaining) < uint64(e.DataLen) {
 			return errors.NewEventDecodeError("gotls.DataLen", fmt.Errorf("data length %d exceeds remaining buffer %d", e.DataLen, remaining))
 		}
@@ -135,9 +126,7 @@ func (e *GoTLSDataEvent) DecodeFromBytes(data []byte) error {
 		}
 
 		e.Data = make([]byte, int(e.DataLen))
-		if err := binary.Read(buf, binary.LittleEndian, &e.Data); err != nil {
-			return errors.NewEventDecodeError("gotls.Data", err)
-		}
+		copy(e.Data, data[goTLSHeaderSize:goTLSHeaderSize+int(e.DataLen)])
 	} else {
 		e.DataLen = 0
 		e.Data = nil

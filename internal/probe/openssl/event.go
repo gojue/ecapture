@@ -116,41 +116,49 @@ type Event struct {
 	destinationPort uint16
 }
 
-// DecodeFromBytes deserializes the event from raw eBPF data.
+// Wire layout of struct ssl_data_event_t (kern/openssl.h). The C enum type
+// occupies the low four bytes of an 8-byte slot whose upper half is alignment
+// padding; DataType reads all eight bytes, matching the historical decoder.
+const (
+	offType          = 0
+	offTs            = 8
+	offPid           = 16
+	offTid           = 20
+	offData          = 24
+	offDataLen       = offData + MaxDataSize
+	offComm          = offDataLen + 4
+	offFd            = offComm + TaskCommLen
+	offVersion       = offFd + 4
+	offBioType       = offVersion + 4
+	tlsDataEventSize = offBioType + 4 // 16440
+)
+
+// DecodeFromBytes deserializes the event from raw eBPF data. Trailing bytes
+// beyond tlsDataEventSize (perf alignment padding) are ignored. Only DataLen
+// payload bytes are copied; the rest of e.Data is zeroed.
 func (e *Event) DecodeFromBytes(data []byte) error {
-	buf := bytes.NewBuffer(data)
-	if err := binary.Read(buf, binary.LittleEndian, &e.DataType); err != nil {
-		return errors.NewEventDecodeError("openssl.DataType", err)
+	if len(data) < tlsDataEventSize {
+		return errors.NewEventDecodeError("openssl.Event",
+			fmt.Errorf("sample too short: got %d bytes, need %d", len(data), tlsDataEventSize))
 	}
-	// Read fields in order matching the eBPF structure
-	if err := binary.Read(buf, binary.LittleEndian, &e.Timestamp); err != nil {
-		return errors.NewEventDecodeError("openssl.Timestamp", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Pid); err != nil {
-		return errors.NewEventDecodeError("openssl.Pid", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Tid); err != nil {
-		return errors.NewEventDecodeError("openssl.Tid", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Data); err != nil {
-		return errors.NewEventDecodeError("openssl.Data", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.DataLen); err != nil {
-		return errors.NewEventDecodeError("openssl.DataLen", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Comm); err != nil {
-		return errors.NewEventDecodeError("openssl.Comm", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Fd); err != nil {
-		return errors.NewEventDecodeError("openssl.Fd", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.Version); err != nil {
-		return errors.NewEventDecodeError("openssl.Version", err)
-	}
-	if err := binary.Read(buf, binary.LittleEndian, &e.BioType); err != nil {
-		return errors.NewEventDecodeError("openssl.BioType", err)
+	le := binary.LittleEndian
+	dataLen := int32(le.Uint32(data[offDataLen:]))
+	if dataLen < 0 || dataLen > MaxDataSize {
+		return errors.NewEventDecodeError("openssl.DataLen",
+			fmt.Errorf("data length %d out of range [0, %d]", dataLen, MaxDataSize))
 	}
 
+	e.DataType = int64(le.Uint64(data[offType:]))
+	e.Timestamp = le.Uint64(data[offTs:])
+	e.Pid = le.Uint32(data[offPid:])
+	e.Tid = le.Uint32(data[offTid:])
+	n := copy(e.Data[:dataLen], data[offData:offData+int(dataLen)])
+	clear(e.Data[n:])
+	e.DataLen = dataLen
+	copy(e.Comm[:], data[offComm:offComm+TaskCommLen])
+	e.Fd = le.Uint32(data[offFd:])
+	e.Version = int32(le.Uint32(data[offVersion:]))
+	e.BioType = le.Uint32(data[offBioType:])
 	return nil
 }
 
