@@ -37,6 +37,7 @@ var postgresCmd = &cobra.Command{
 
 func init() {
 	postgresCmd.PersistentFlags().StringVarP(&postgresConfig.PostgresPath, "postgres", "m", "/usr/bin/postgres", "Path to the PostgreSQL server executable.")
+	postgresCmd.PersistentFlags().StringVar(&postgresConfig.PostgresPath, "binary", "/usr/bin/postgres", "Alias of --postgres: path to the PostgreSQL server executable. Unlike the TLS commands, -m here is not a capture mode.")
 	postgresCmd.PersistentFlags().StringVarP(&postgresConfig.FuncName, "funcname", "f", "", "Server function to trace (default exec_simple_query). Its first argument must be the SQL string.")
 	postgresCmd.PersistentFlags().BoolVar(&globalConf.PerfReorder, "perf-reorder", false, perfReorderHelp)
 	postgresCmd.PersistentFlags().UintVar(&globalConf.PerfReorderLagMs, "perf-reorder-lag-ms", 10, perfReorderLagHelp)

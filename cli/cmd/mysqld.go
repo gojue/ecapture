@@ -39,6 +39,7 @@ Setting --funcname or --offset selects the MySQL 5.6/MariaDB calling convention.
 
 func init() {
 	mysqldCmd.PersistentFlags().StringVarP(&mysqlConfig.MysqlPath, "mysqld", "m", "/usr/sbin/mariadbd", "Path to the mysqld or mariadbd server executable.")
+	mysqldCmd.PersistentFlags().StringVar(&mysqlConfig.MysqlPath, "binary", "/usr/sbin/mariadbd", "Alias of --mysqld: path to the mysqld or mariadbd server executable. Unlike the TLS commands, -m here is not a capture mode.")
 	mysqldCmd.PersistentFlags().Uint64VarP(&mysqlConfig.Offset, "offset", "", 0, "File offset of dispatch_command in the server executable, in decimal or hexadecimal (0x...).")
 	mysqldCmd.PersistentFlags().StringVarP(&mysqlConfig.FuncName, "funcname", "f", "", "Exact ELF symbol name for dispatch_command, including any C++ name mangling.")
 	mysqldCmd.PersistentFlags().BoolVar(&globalConf.PerfReorder, "perf-reorder", false, perfReorderHelp)
