@@ -113,7 +113,7 @@ func postReload(t *testing.T, address string) (int, string) {
 	if err != nil {
 		t.Fatalf("reload request failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(body)
 }
