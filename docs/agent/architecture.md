@@ -233,7 +233,11 @@ exact go-bindata key before a probe attempts to load it.
 
 - GnuTLS version selection is patch-specific because its master-secret offsets
   vary across releases. Keep `gnuTLSVersionAssets`, the matching C sources,
-  and `variables.mk:TARGETS` synchronized.
+  and `variables.mk:TARGETS` synchronized. Distribution builds whose layout
+  differs from the upstream release they report are keyed separately in
+  `gnuTLSBackportAssets` as `<release>@<distro tag>`; the tag is read from the
+  RPM package metadata note (`.note.package`) only when the version was
+  detected from the library, never for an explicit `--ssl_version`.
 - Runtime reload uses a fresh probe context and reattaches borrowed runtime
   output dependencies, but keeps the originally selected factory probe type.
   HTTP success is sent only after the candidate generation starts; a failed

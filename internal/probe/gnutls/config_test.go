@@ -15,7 +15,10 @@
 package gnutls
 
 import (
+	"encoding/binary"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gojue/ecapture/v2/internal/config"
@@ -420,6 +423,175 @@ func TestCaptureModeRequiresSeparateNativeFiles(t *testing.T) {
 			if cfg.GetEventCollectorAddr() != path {
 				t.Fatal("native output did not use its explicit file")
 			}
+		}
+	}
+}
+
+// TestGnuTLSBackportAssetsHaveSources keeps distribution backport entries
+// synchronized with kern/gnutls_*_kern.c and variables.mk:TARGETS.
+func TestGnuTLSBackportAssetsHaveSources(t *testing.T) {
+	root := filepath.Join("..", "..", "..")
+	targets, err := os.ReadFile(filepath.Join(root, "variables.mk"))
+	if err != nil {
+		t.Fatalf("read variables.mk: %v", err)
+	}
+	for key, asset := range gnuTLSBackportAssets {
+		release, tag, ok := strings.Cut(key, "@")
+		if !ok || tag == "" {
+			t.Errorf("backport key %q is not a <release>@<tag> string", key)
+			continue
+		}
+		if _, ok := gnuTLSVersionAssets[release]; !ok {
+			t.Errorf("backport key %q release %q is not an upstream table version", key, release)
+		}
+		name, ok := strings.CutSuffix(asset, "_kern.o")
+		if !ok {
+			t.Errorf("asset %q for %s does not end in _kern.o", asset, key)
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(root, "kern", name+"_kern.c")); err != nil {
+			t.Errorf("asset %q for %s has no kern/%s_kern.c: %v", asset, key, name, err)
+		}
+		if !strings.Contains(string(targets), "TARGETS += kern/"+name+"\n") {
+			t.Errorf("variables.mk has no \"TARGETS += kern/%s\" line for %s", name, key)
+		}
+	}
+}
+
+func TestAssetForVersionBackport(t *testing.T) {
+	asset, ok := assetForVersion("3.8.9@el10")
+	if !ok || asset != "gnutls_3_8_9_el10_kern.o" {
+		t.Errorf("assetForVersion(%q) = (%q, %v), want (%q, true)", "3.8.9@el10", asset, ok, "gnutls_3_8_9_el10_kern.o")
+	}
+	// Upstream release keys still resolve through the release table.
+	if asset, ok := assetForVersion("3.8.9"); !ok || asset != "gnutls_3_8_7_kern.o" {
+		t.Errorf("assetForVersion(%q) = (%q, %v), want (%q, true)", "3.8.9", asset, ok, "gnutls_3_8_7_kern.o")
+	}
+	if _, ok := assetForVersion("3.8.9@fc42"); ok {
+		t.Errorf("assetForVersion(%q) unexpectedly found", "3.8.9@fc42")
+	}
+}
+
+func TestConfig_BackportAssetSelection(t *testing.T) {
+	cfg := NewConfig()
+	cfg.GnuVersion = "3.8.9"
+	cfg.AssetVersion = "3.8.9@el10"
+	if !cfg.IsSupportedVersion() {
+		t.Errorf("IsSupportedVersion() = false for a distro backport match")
+	}
+	if got := cfg.GetBPFFileName(); got != "gnutls_3_8_9_el10_kern.o" {
+		t.Errorf("GetBPFFileName() = %q, want %q", got, "gnutls_3_8_9_el10_kern.o")
+	}
+}
+
+func TestDistroTagFromPackageVersion(t *testing.T) {
+	tests := []struct {
+		pkgVersion string
+		want       string
+	}{
+		{"3.8.9-9.el10", "el10"},
+		{"3.8.9-11.el10_0", "el10"},
+		{"3.8.9-9.el10.x86_64", "el10"},
+		{"3.8.9-3.fc42", ""},
+		{"3.8.9-150600.21.3", ""},
+		{"3.8.9-1.el10a", ""},
+		{"3.8.9", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := distroTagFromPackageVersion(tt.pkgVersion); got != tt.want {
+			t.Errorf("distroTagFromPackageVersion(%q) = %q, want %q", tt.pkgVersion, got, tt.want)
+		}
+	}
+}
+
+// buildNote encodes one ELF note record: namesz, descsz, type, then the
+// 4-byte aligned name and descriptor. descPad adds NUL bytes inside descsz,
+// as RPM does for the JSON payload.
+func buildNote(order binary.ByteOrder, name string, noteType uint32, desc string, descPad int) []byte {
+	nameBytes := append([]byte(name), 0)
+	descBytes := append([]byte(desc), make([]byte, descPad)...)
+	out := make([]byte, 12)
+	order.PutUint32(out[0:4], uint32(len(nameBytes)))
+	order.PutUint32(out[4:8], uint32(len(descBytes)))
+	order.PutUint32(out[8:12], noteType)
+	out = append(out, nameBytes...)
+	for len(out)%4 != 0 {
+		out = append(out, 0)
+	}
+	out = append(out, descBytes...)
+	for len(out)%4 != 0 {
+		out = append(out, 0)
+	}
+	return out
+}
+
+func TestDistroTagFromPackageNote(t *testing.T) {
+	const el10 = `{"type":"rpm","name":"gnutls","version":"3.8.9-9.el10","architecture":"x86_64","osCpe":"cpe:/o:redhat:enterprise_linux:10"}`
+	le := binary.LittleEndian
+	rpmNote := buildNote(le, fdoNoteOwner, fdoPackagingMetadataNoteType, el10, 3)
+	otherNote := buildNote(le, "GNU", 3, "0123456789abcdef", 0)
+
+	tests := []struct {
+		name  string
+		data  []byte
+		order binary.ByteOrder
+		want  string
+	}{
+		{"rpm el10 note", rpmNote, le, "el10"},
+		{"rpm note after unrelated note", append(append([]byte{}, otherNote...), rpmNote...), le, "el10"},
+		{"rpm note with trailing padding", append(append([]byte{}, rpmNote...), make([]byte, 8)...), le, "el10"},
+		{"big-endian rpm note", buildNote(binary.BigEndian, fdoNoteOwner, fdoPackagingMetadataNoteType, el10, 0), binary.BigEndian, "el10"},
+		{"fedora rpm note", buildNote(le, fdoNoteOwner, fdoPackagingMetadataNoteType, `{"type":"rpm","name":"gnutls","version":"3.8.9-3.fc42"}`, 0), le, ""},
+		{"deb note", buildNote(le, fdoNoteOwner, fdoPackagingMetadataNoteType, `{"type":"deb","name":"libgnutls30","version":"3.8.9-1.el10"}`, 0), le, ""},
+		{"wrong owner", buildNote(le, "FDX", fdoPackagingMetadataNoteType, el10, 0), le, ""},
+		{"wrong type", buildNote(le, fdoNoteOwner, 1, el10, 0), le, ""},
+		{"invalid json", buildNote(le, fdoNoteOwner, fdoPackagingMetadataNoteType, `{"type":"rpm",`, 0), le, ""},
+		{"only unrelated note", otherNote, le, ""},
+		{"empty", nil, le, ""},
+		{"short header", rpmNote[:11], le, ""},
+		{"truncated descriptor", rpmNote[:len(rpmNote)-8], le, ""},
+		{"huge sizes", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e, 0x1a, 0xfe, 0xca}, le, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := distroTagFromPackageNote(tt.data, tt.order); got != tt.want {
+				t.Errorf("distroTagFromPackageNote() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReadGnuTLSDistroTagNonELF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "libgnutls.so.30")
+	if err := os.WriteFile(path, []byte("not an ELF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readGnuTLSDistroTag(path); got != "" {
+		t.Errorf("readGnuTLSDistroTag(non-ELF) = %q, want empty", got)
+	}
+	if got := readGnuTLSDistroTag(filepath.Join(t.TempDir(), "missing")); got != "" {
+		t.Errorf("readGnuTLSDistroTag(missing) = %q, want empty", got)
+	}
+}
+
+func TestValidateExplicitVersionSkipsBackport(t *testing.T) {
+	dir := t.TempDir()
+	lib := filepath.Join(dir, "libgnutls.so.30")
+	if err := os.WriteFile(lib, []byte("not an ELF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := NewConfig()
+	cfg.GnutlsPath = lib
+	cfg.GnuVersion = "3.8.9"
+	cfg.CaptureMode = handlers.ModeKeylog
+	cfg.KeylogFile = filepath.Join(dir, "capture.keylog")
+	for i := 0; i < 2; i++ {
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() #%d error: %v", i+1, err)
+		}
+		if cfg.AssetVersion != "3.8.9" || cfg.GetBPFFileName() != "gnutls_3_8_7_kern.o" {
+			t.Fatalf("Validate() #%d: AssetVersion=%q asset=%q", i+1, cfg.AssetVersion, cfg.GetBPFFileName())
 		}
 	}
 }

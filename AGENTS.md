@@ -238,7 +238,10 @@ verification matrix live in `docs/agent/build-test.md`.
 
 - GnuTLS uses versioned C assets selected from the detected library patch
   release; keep the supported version-to-asset table synchronized with
-  `kern/gnutls_*_kern.c`.
+  `kern/gnutls_*_kern.c`. Distribution backports with a different struct
+  layout are keyed as `<release>@<distro tag>` (e.g. `3.8.9@el10`) in
+  `gnuTLSBackportAssets`; the tag comes from the RPM package metadata note
+  embedded in the library.
 - Runtime reload reattaches process-lifetime output dependencies and creates a
   fresh probe context, but retains the original factory probe type; it is not
   a cross-probe hot-swap facility.

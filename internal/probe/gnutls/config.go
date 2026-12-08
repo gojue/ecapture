@@ -15,7 +15,9 @@
 package gnutls
 
 import (
+	"bytes"
 	"debug/elf"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -64,6 +66,28 @@ var gnuTLSVersionAssets = map[string]string{
 	"3.8.13": "gnutls_3_8_11_kern.o",
 }
 
+// gnuTLSBackportAssets maps a distribution build whose struct layout differs
+// from the upstream release it reports to its eBPF asset. Keys are
+// "<release>@<distro tag>" (e.g. "3.8.9@el10"); the tag comes from the RPM
+// package metadata note embedded in the library, so upstream builds of the
+// same release keep resolving through gnuTLSVersionAssets.
+var gnuTLSBackportAssets = map[string]string{
+	// RHEL 10 backported the upstream 3.8.10 internals_st growth
+	// (client_hello_exts) with a smaller array, so its TLS 1.3 key offsets
+	// are unique to the el10 build.
+	"3.8.9@el10": "gnutls_3_8_9_el10_kern.o",
+}
+
+// assetForVersion resolves the eBPF asset for an asset key. Distribution
+// backport entries win over the upstream release table.
+func assetForVersion(version string) (string, bool) {
+	if asset, ok := gnuTLSBackportAssets[version]; ok {
+		return asset, true
+	}
+	asset, ok := gnuTLSVersionAssets[version]
+	return asset, ok
+}
+
 // Default library paths to search for GnuTLS
 var defaultGnuTLSPaths = []string{
 	"/usr/lib/x86_64-linux-gnu/libgnutls.so.30",
@@ -84,7 +108,10 @@ type Config struct {
 	config.DecryptConfig
 	config.CaptureInterfaceConfig
 	GnutlsPath string `json:"gnutlspath"` // Path to libgnutls.so
-	GnuVersion string `json:"gnuversion"` // Detected GnuTLS version
+	GnuVersion string `json:"gnuversion"` // Detected or --ssl_version GnuTLS version
+	// AssetVersion is the key whose asset is used: GnuVersion, or
+	// "<release>@<distro tag>" for a distribution backport build.
+	AssetVersion string `json:"asset_version"`
 
 	// Capture mode configuration
 	CaptureMode string `json:"capturemode"` // "text", "keylog", or "pcap"
@@ -94,6 +121,11 @@ type Config struct {
 	// Pcap mode configuration
 	PcapFile   string `json:"pcapfile"`   // Path to pcap/pcapng file (for pcap mode)
 	PcapFilter string `json:"pcapfilter"` // BPF filter expression (for pcap mode)
+
+	// versionDetected records that GnuVersion came from the library rather
+	// than from an explicit --ssl_version/JSON value, so repeated Validate
+	// calls keep resolving distribution backport builds.
+	versionDetected bool
 }
 
 // NewConfig creates a new GnuTLS probe configuration.
@@ -104,15 +136,25 @@ func NewConfig() *Config {
 	}
 }
 
-// IsSupportedVersion checks if the detected GnuTLS version is supported.
+// assetVersion returns the key used for asset selection. Before Validate has
+// resolved AssetVersion it falls back to GnuVersion.
+func (c *Config) assetVersion() string {
+	if c.AssetVersion != "" {
+		return c.AssetVersion
+	}
+	return c.GnuVersion
+}
+
+// IsSupportedVersion reports whether the configuration resolves to a GnuTLS asset.
 func (c *Config) IsSupportedVersion() bool {
-	_, ok := gnuTLSVersionAssets[c.GnuVersion]
+	_, ok := assetForVersion(c.assetVersion())
 	return ok
 }
 
-// GetBPFFileName returns the BPF bytecode filename for the detected GnuTLS version.
+// GetBPFFileName returns the BPF bytecode filename for the resolved GnuTLS asset.
 func (c *Config) GetBPFFileName() string {
-	return gnuTLSVersionAssets[c.GnuVersion]
+	asset, _ := assetForVersion(c.assetVersion())
+	return asset
 }
 
 // Bytes serializes the configuration to JSON.
@@ -140,7 +182,9 @@ func (c *Config) Validate() error {
 		if err := c.detectVersion(); err != nil {
 			return err
 		}
+		c.versionDetected = true
 	}
+	c.resolveAssetVersion()
 
 	// Validate that the detected version is supported
 	if !c.IsSupportedVersion() {
@@ -154,6 +198,23 @@ func (c *Config) Validate() error {
 	}
 
 	return nil
+}
+
+// resolveAssetVersion sets AssetVersion from GnuVersion. A version detected
+// from the library may belong to a distribution build whose struct layout was
+// backported ahead of upstream, so the package metadata note is checked for a
+// matching gnuTLSBackportAssets entry first. An explicit --ssl_version is
+// honored as-is. The result is deterministic, keeping Validate idempotent.
+func (c *Config) resolveAssetVersion() {
+	c.AssetVersion = c.GnuVersion
+	if !c.versionDetected {
+		return
+	}
+	if tag := readGnuTLSDistroTag(c.GnutlsPath); tag != "" {
+		if key := c.GnuVersion + "@" + tag; gnuTLSBackportAssets[key] != "" {
+			c.AssetVersion = key
+		}
+	}
 }
 
 // validateCaptureMode validates the capture mode configuration.
@@ -309,6 +370,93 @@ func readGnuTLSVersion(binaryPath string) (string, error) {
 	}
 
 	return "", fmt.Errorf("GnuTLS version string not found in %s", binaryPath)
+}
+
+// FDO packaging metadata note (systemd's "package metadata for executable
+// files" specification), embedded by RPM-based distributions.
+const (
+	fdoPackagingMetadataNoteType = 0xCAFE1A7E
+	fdoNoteOwner                 = "FDO"
+)
+
+// packageMetadata is the JSON payload of the FDO packaging metadata note.
+type packageMetadata struct {
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// rpmDistroTagPattern extracts the distribution tag of an RPM release, e.g.
+// "el10" from "3.8.9-9.el10" or "3.8.9-11.el10_0".
+var rpmDistroTagPattern = regexp.MustCompile(`\.(el\d+)(?:_\d+)?(?:\.|$)`)
+
+// readGnuTLSDistroTag reads the RPM package metadata note embedded in the
+// library and returns the distribution tag of its package release (e.g.
+// "el10" for "3.8.9-9.el10"). It returns "" when the note is absent, for
+// example on non-RPM distributions, or malformed.
+func readGnuTLSDistroTag(binaryPath string) string {
+	f, err := elf.Open(binaryPath)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	s := f.Section(".note.package")
+	if s == nil {
+		return ""
+	}
+	data, err := s.Data()
+	if err != nil {
+		return ""
+	}
+	return distroTagFromPackageNote(data, f.ByteOrder)
+}
+
+// distroTagFromPackageNote walks the ELF notes in data and returns the
+// distribution tag of the first FDO packaging metadata note of an RPM
+// package. Truncated or malformed notes yield "".
+func distroTagFromPackageNote(data []byte, order binary.ByteOrder) string {
+	for len(data) >= 12 {
+		nameSize := uint64(order.Uint32(data[0:4]))
+		descSize := uint64(order.Uint32(data[4:8]))
+		noteType := order.Uint32(data[8:12])
+		data = data[12:]
+		nameEnd := (nameSize + 3) &^ 3
+		descEnd := (descSize + 3) &^ 3
+		if uint64(len(data)) < nameEnd+descEnd {
+			return ""
+		}
+		name := string(bytes.TrimRight(data[:nameSize], "\x00"))
+		// The RPM note pads the JSON payload with NUL bytes inside descsz.
+		desc := bytes.TrimRight(data[nameEnd:nameEnd+descSize], "\x00")
+		data = data[nameEnd+descEnd:]
+
+		if noteType != fdoPackagingMetadataNoteType || name != fdoNoteOwner {
+			continue
+		}
+		var meta packageMetadata
+		if err := json.Unmarshal(desc, &meta); err != nil {
+			return ""
+		}
+		if meta.Type != "rpm" {
+			return ""
+		}
+		return distroTagFromPackageVersion(meta.Version)
+	}
+	return ""
+}
+
+// distroTagFromPackageVersion extracts the distribution tag from an RPM
+// version-release string (e.g. "el10" from "3.8.9-9.el10"). It returns ""
+// when no recognized tag is present.
+func distroTagFromPackageVersion(pkgVersion string) string {
+	match := rpmDistroTagPattern.FindStringSubmatch(pkgVersion)
+	if len(match) != 2 {
+		return ""
+	}
+	return match[1]
 }
 
 // validateNetworkInterface checks if the specified network interface exists.
