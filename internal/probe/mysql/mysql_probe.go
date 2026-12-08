@@ -214,7 +214,7 @@ func (p *Probe) setupManager() error {
 				BinaryPath:       binaryPath,
 			},
 		}
-	default:
+	case MysqlVersion56:
 		// MySQL 5.6 and MariaDB
 		probes = []*manager.Probe{
 			{
@@ -232,6 +232,13 @@ func (p *Probe) setupManager() error {
 				BinaryPath:       binaryPath,
 			},
 		}
+	default:
+		// Never fall back to the 5.6 programs: on a 5.7/8.0 server they
+		// would capture empty queries without any error.
+		return errors.NewConfigurationError(
+			"Unknown MySQL version; validate the configuration or set --mysql-version=56|57|80",
+			fmt.Errorf("unsupported mysql version %d", version),
+		).WithContext("path", binaryPath).WithContext("funcname", funcName)
 	}
 
 	p.bpfManager = &manager.Manager{
