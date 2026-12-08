@@ -29,8 +29,12 @@ import (
 )
 
 // FileWriter writes to a local file or FIFO; rotation is regular-file only.
+// Writes to a regular file that is not rotated go through a syncedFileSink,
+// so Flush makes data visible without waiting for the disk and syncs are
+// batched in the background.
 type FileWriter struct {
 	file         *os.File
+	synced       *syncedFileSink
 	rotateLog    *roratelog.Logger
 	buffered     *bufio.Writer
 	path         string
@@ -108,9 +112,15 @@ func NewFileWriter(config FileWriterConfig) (*FileWriter, error) {
 	fw.fifo = info.Mode()&os.ModeNamedPipe != 0
 	fw.writeTimeout = 5 * time.Second
 
+	var dst io.Writer = file
+	if info.Mode().IsRegular() {
+		fw.synced = newSyncedFileSink(file)
+		dst = fw.synced
+	}
+
 	// Setup buffering if requested
 	if config.BufferSize > 0 {
-		fw.buffered = bufio.NewWriterSize(file, config.BufferSize)
+		fw.buffered = bufio.NewWriterSize(dst, config.BufferSize)
 	}
 
 	return fw, nil
@@ -139,6 +149,8 @@ func (w *FileWriter) writeLocked(p []byte) (n int, err error) {
 		n, err = w.rotateLog.Write(p)
 	} else if w.buffered != nil {
 		n, err = w.buffered.Write(p)
+	} else if w.synced != nil {
+		n, err = w.synced.Write(p)
 	} else {
 		n, err = w.file.Write(p)
 	}
@@ -158,13 +170,18 @@ func (w *FileWriter) Close() error {
 	w.closed = true
 
 	flushErr := w.flushLocked()
-	var closeErr error
-	if w.rotateLog != nil {
-		closeErr = w.rotateLog.Close()
-	} else if w.file != nil {
-		closeErr = w.file.Close()
+	switch {
+	case w.rotateLog != nil:
+		w.closeErr = stderrors.Join(flushErr, w.rotateLog.Close())
+	case w.synced != nil:
+		// The synced sink latches every write and sync failure, so its Close
+		// result already includes flushErr. Close syncs the last batch.
+		w.closeErr = w.synced.Close()
+	case w.file != nil:
+		w.closeErr = stderrors.Join(flushErr, w.file.Close())
+	default:
+		w.closeErr = flushErr
 	}
-	w.closeErr = stderrors.Join(flushErr, closeErr)
 	return w.closeErr
 }
 
@@ -173,7 +190,8 @@ func (w *FileWriter) Name() string {
 	return fmt.Sprintf("file:%s", w.path)
 }
 
-// Flush drains buffered data and syncs regular files. FIFOs cannot be synced.
+// Flush drains buffered data to the file so readers can see it. It does not
+// fsync: regular files are synced in the background and on Close.
 func (w *FileWriter) Flush() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -195,11 +213,9 @@ func (w *FileWriter) flushLocked() error {
 			return err
 		}
 	}
-
-	if w.file != nil && !w.fifo {
-		return w.file.Sync()
+	if w.synced != nil {
+		return w.synced.Flush() // Reports a failed background sync.
 	}
-
 	return nil
 }
 
@@ -216,20 +232,22 @@ func (w *FileWriter) prepareWriteLocked() error {
 }
 
 const (
-	jsonSyncInterval = 500 * time.Millisecond
-	jsonSyncRecords  = 100
+	fileSyncInterval = 500 * time.Millisecond
+	fileSyncRecords  = 100
 )
 
-type jsonSyncFile interface {
+type syncableFile interface {
 	io.WriteCloser
 	Name() string
 	Sync() error
 }
 
-// jsonFileSink appends each JSON line immediately. A single worker syncs
-// completed writes without holding the lock that serializes new records.
-type jsonFileSink struct {
-	file  jsonSyncFile
+// syncedFileSink appends each record to a regular file immediately. A single
+// worker syncs completed writes after fileSyncRecords writes or fileSyncInterval
+// from the first unsynced write, without holding the lock that serializes new
+// records. Close syncs the remainder.
+type syncedFileSink struct {
+	file  syncableFile
 	timer *time.Timer
 	done  chan struct{}
 
@@ -239,16 +257,16 @@ type jsonFileSink struct {
 	failure error
 }
 
-func newJSONFileSink(file jsonSyncFile) *jsonFileSink {
-	s := &jsonFileSink{file: file, timer: time.NewTimer(jsonSyncInterval), done: make(chan struct{})}
+func newSyncedFileSink(file syncableFile) *syncedFileSink {
+	s := &syncedFileSink{file: file, timer: time.NewTimer(fileSyncInterval), done: make(chan struct{})}
 	s.timer.Stop()
 	go s.run()
 	return s
 }
 
-func (s *jsonFileSink) Name() string { return "file:" + s.file.Name() }
+func (s *syncedFileSink) Name() string { return "file:" + s.file.Name() }
 
-func (s *jsonFileSink) Write(p []byte) (int, error) {
+func (s *syncedFileSink) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failure != nil {
@@ -266,8 +284,8 @@ func (s *jsonFileSink) Write(p []byte) (int, error) {
 		s.pending++
 		switch s.pending {
 		case 1:
-			s.timer.Reset(jsonSyncInterval)
-		case jsonSyncRecords:
+			s.timer.Reset(fileSyncInterval)
+		case fileSyncRecords:
 			s.timer.Reset(0)
 		}
 	}
@@ -275,13 +293,13 @@ func (s *jsonFileSink) Write(p []byte) (int, error) {
 }
 
 // Write goes directly to the file, so every complete line is already visible.
-func (s *jsonFileSink) Flush() error {
+func (s *syncedFileSink) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.failure
 }
 
-func (s *jsonFileSink) run() {
+func (s *syncedFileSink) run() {
 	defer close(s.done)
 	for range s.timer.C {
 		s.mu.Lock()
@@ -313,7 +331,7 @@ func (s *jsonFileSink) run() {
 	}
 }
 
-func (s *jsonFileSink) Close() error {
+func (s *syncedFileSink) Close() error {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true

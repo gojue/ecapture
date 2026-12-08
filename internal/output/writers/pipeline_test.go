@@ -110,7 +110,8 @@ func TestJSONSinkAppendsSensitiveRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		require.IsType(t, (*jsonFileSink)(nil), sink)
+		require.IsType(t, (*FileWriter)(nil), sink)
+		require.NotNil(t, sink.(*FileWriter).synced, "regular JSON files must sync in the background")
 		if _, err := sink.Write([]byte(record)); err != nil {
 			t.Fatal(err)
 		}
@@ -158,7 +159,7 @@ func publishJSONLine(t *testing.T, sink ByteSink) {
 func TestJSONFileSyncRecordLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		file := &syncTestFile{}
-		sink := newJSONFileSink(file)
+		sink := newSyncedFileSink(file)
 		t.Cleanup(func() { require.NoError(t, sink.Close()) })
 		for range 99 {
 			publishJSONLine(t, sink)
@@ -179,7 +180,7 @@ func TestJSONFileSyncAgeAndConcurrentWrite(t *testing.T) {
 			}
 			return nil
 		}}
-		sink := newJSONFileSink(file)
+		sink := newSyncedFileSink(file)
 		t.Cleanup(func() { _ = sink.Close() })
 		time.Sleep(100 * time.Millisecond) // Measure the deadline from the first write.
 		publishJSONLine(t, sink)
@@ -210,10 +211,10 @@ func TestJSONFileReportsBackgroundSyncError(t *testing.T) {
 			}
 			return retryErr
 		}}
-		sink := newJSONFileSink(file)
+		sink := newSyncedFileSink(file)
 		t.Cleanup(func() { _ = sink.Close() })
 		publishJSONLine(t, sink)
-		time.Sleep(jsonSyncInterval)
+		time.Sleep(fileSyncInterval)
 		synctest.Wait()
 		require.ErrorIs(t, sink.Flush(), syncErr)
 		n, err := sink.Write([]byte("later\n"))
@@ -223,6 +224,100 @@ func TestJSONFileReportsBackgroundSyncError(t *testing.T) {
 		require.ErrorIs(t, err, syncErr)
 		require.ErrorIs(t, err, retryErr)
 	})
+}
+
+// newSyncTestFileWriter builds the FileWriter that NewFileWriter returns for a
+// regular file, around a file whose syncs are counted.
+func newSyncTestFileWriter(file *syncTestFile, bufferSize int) *FileWriter {
+	w := &FileWriter{path: "sync-test", synced: newSyncedFileSink(file)}
+	if bufferSize > 0 {
+		w.buffered = bufio.NewWriterSize(w.synced, bufferSize)
+	}
+	return w
+}
+
+// Native keylog (unbuffered) and pcapng (buffered) files follow the JSON file
+// policy: Flush does not fsync, syncs happen after fileSyncRecords writes or
+// fileSyncInterval, and Close syncs the remainder.
+func TestFileWriterFlushBatchesSyncs(t *testing.T) {
+	for _, bufferSize := range []int{0, 64 * 1024} {
+		t.Run(fmt.Sprintf("buffer=%d", bufferSize), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				file := &syncTestFile{}
+				w := newSyncTestFileWriter(file, bufferSize)
+				record := []byte("CLIENT_RANDOM 00 11\n")
+				writeAndFlush := func() {
+					t.Helper()
+					_, err := w.Write(record)
+					require.NoError(t, err)
+					require.NoError(t, w.Flush())
+				}
+				for range fileSyncRecords - 1 {
+					writeAndFlush()
+				}
+				synctest.Wait()
+				require.Equal(t, int32(0), file.syncCalls.Load(), "Flush must not fsync")
+				require.Equal(t, (fileSyncRecords-1)*len(record), len(file.Bytes()), "flushed records must reach the file")
+				writeAndFlush()
+				synctest.Wait()
+				require.Equal(t, int32(1), file.syncCalls.Load(), "record limit reached")
+
+				writeAndFlush()
+				time.Sleep(fileSyncInterval)
+				synctest.Wait()
+				require.Equal(t, int32(2), file.syncCalls.Load(), "oldest unsynced record reached the interval")
+
+				writeAndFlush()
+				require.NoError(t, w.Close())
+				require.Equal(t, int32(3), file.syncCalls.Load(), "Close must sync the last record")
+				require.True(t, file.closed)
+				require.Equal(t, bytes.Repeat(record, fileSyncRecords+2), file.Bytes())
+			})
+		})
+	}
+}
+
+func TestFileWriterReportsBackgroundSyncError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		syncErr := errors.New("sync failed")
+		file := &syncTestFile{onSync: func(int32) error { return syncErr }}
+		w := newSyncTestFileWriter(file, 0)
+		_, err := w.Write([]byte("CLIENT_RANDOM 00 11\n"))
+		require.NoError(t, err)
+		require.NoError(t, w.Flush())
+		time.Sleep(fileSyncInterval)
+		synctest.Wait()
+		require.ErrorIs(t, w.Flush(), syncErr)
+		_, err = w.Write([]byte("later\n"))
+		require.ErrorIs(t, err, syncErr)
+		require.ErrorIs(t, w.Close(), syncErr)
+		require.True(t, file.closed)
+	})
+}
+
+// Flush must leave every record readable from the file before Close, which is
+// what live keylog consumers rely on.
+func TestFileWriterFlushMakesRegularFileDataVisible(t *testing.T) {
+	for _, format := range []EventFormat{EventFormatKeylog, EventFormatPcapng} {
+		t.Run(string(format), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "capture."+string(format))
+			sink, err := NewWriterFactory().CreateEventSink(EventSinkOptions{Address: path, Format: format})
+			require.NoError(t, err)
+			require.NotNil(t, sink.(*FileWriter).synced)
+			var want []byte
+			for _, record := range []string{"first\n", "second\n"} {
+				_, err := sink.Write([]byte(record))
+				require.NoError(t, err)
+				require.NoError(t, sink.Flush())
+				want = append(want, record...)
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, string(want), string(data))
+			}
+			require.NoError(t, sink.Close())
+			require.NoError(t, sink.Close())
+		})
+	}
 }
 
 func TestNativeFileURIPreservesLiteralEscapes(t *testing.T) {
@@ -734,6 +829,9 @@ func TestFIFOSinksPreserveBytesAndClose(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = sink.Close() })
+			if fw, ok := sink.(*FileWriter); !ok || fw.synced != nil {
+				t.Fatalf("FIFO sink = %T, want an unsynced *FileWriter", sink)
+			}
 			if err := reader.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 				t.Fatal(err)
 			}

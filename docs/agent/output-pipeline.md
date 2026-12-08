@@ -40,8 +40,12 @@ type ByteSink interface {
 owns terminal/JSON publishers and the stream server. Handlers borrow them.
 `JSONPublisher` writes and flushes one v2 `LogEntry` per line, with ordered,
 bounded network I/O and latched errors; it never reconnects within a generation.
-Regular JSON files append each line immediately and sync in the background at
-100 pending records or 500 ms from the first one. Close syncs any remainder.
+Regular files that `FileWriter` writes without rotation (JSON, text, keylog
+and pcapng) write each record or flushed buffer immediately and sync in the
+background at 100 pending writes or 500 ms from the first one. Flush never
+waits for the disk. Close syncs any remainder; a failed sync is
+latched and returned by later writes, flushes and Close. Rotated files are not
+synced.
 `ConsolePublisher` serializes whole records. It prefixes each TEXT event once
 and preserves the payload bytes, including CRLF, blank lines and control bytes.
 It adds a final newline only when needed to separate the next record.
@@ -262,7 +266,7 @@ cannot alias another destination. Other special files remain unsupported.
 
 The shared file writer opens nonblocking, fails immediately without a reader,
 and bounds each FIFO write/flush to five seconds. FIFO flush drains user-space
-buffers without fsync; regular-file durability is unchanged. The first FIFO
+buffers without fsync, as regular-file flush does. The first FIFO
 write failure is retained through close, with no reconnect or partial retry.
 Native artifact handles close on reload; keep a read end open across the EOF
 boundary so the next generation can open its writer and emit a fresh pcapng

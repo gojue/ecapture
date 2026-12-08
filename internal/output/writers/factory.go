@@ -231,19 +231,8 @@ func (f *WriterFactory) CreateJSONSink(address string) (ByteSink, error) {
 		if err := ValidateArtifactFile(address); err != nil {
 			return nil, err
 		}
-		writer, err := NewFileWriter(FileWriterConfig{Path: parsed.name, Permissions: 0600})
-		if err != nil {
-			return nil, err
-		}
-		info, err := writer.file.Stat()
-		if err != nil {
-			_ = writer.Close()
-			return nil, err
-		}
-		if info.Mode().IsRegular() {
-			return newJSONFileSink(writer.file), nil
-		}
-		return writer, nil
+		// Regular files sync in the background; FIFOs are never synced.
+		return NewFileWriter(FileWriterConfig{Path: parsed.name, Permissions: 0600})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
