@@ -18,6 +18,9 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
 )
@@ -170,5 +173,33 @@ func TestTextPublisherUsesFormattedPayloadEvenWhenRawBytesExist(t *testing.T) {
 	envelope := publisher.last(t)
 	if string(envelope.Payload) != event.StringHex() || envelope.OriginalLength != 7 {
 		t.Fatalf("formatted payload or original byte length lost: %#v", envelope)
+	}
+}
+
+func monoNowNs(t *testing.T) uint64 {
+	t.Helper()
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		t.Skipf("clock_gettime unavailable: %v", err)
+	}
+	return uint64(ts.Sec*1e9 + ts.Nsec)
+}
+
+func TestPublisherHandlerUsesWallClockForMonoTimestamps(t *testing.T) {
+	publisher := &recordingEventPublisher{}
+	handler, err := NewPublisherHandler(publisher, domain.CaptureFormatText, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := &mockTLSDataEvent{pid: 1, comm: "curl", data: []byte("x"), dataLen: 1, timestamp: monoNowNs(t)}
+	if err = handler.Handle(event); err != nil {
+		t.Fatal(err)
+	}
+	got := publisher.last(t).Timestamp
+	if got.Year() < 2020 {
+		t.Fatalf("envelope timestamp %v was interpreted as epoch", got)
+	}
+	if d := time.Since(got); d < -time.Second || d > time.Second {
+		t.Fatalf("envelope timestamp %v is %v away from now", got, d)
 	}
 }

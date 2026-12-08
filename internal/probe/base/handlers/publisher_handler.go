@@ -23,6 +23,7 @@ import (
 	"github.com/gojue/ecapture/v2/internal/domain"
 	"github.com/gojue/ecapture/v2/internal/errors"
 	"github.com/gojue/ecapture/v2/internal/output/writers"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 // PublisherHandler forwards typed domain events in parallel with raw artifact
@@ -92,8 +93,8 @@ func (h *PublisherHandler) envelope(event domain.Event, sequence uint64) domain.
 	if h.format == domain.CaptureFormatKeylog || h.format == domain.CaptureFormatPcapng {
 		envelope.Sensitivity = domain.SensitivitySensitive
 	}
-	if value, ok := event.(interface{ GetTimestampTime() time.Time }); ok {
-		if timestamp := value.GetTimestampTime(); !timestamp.IsZero() {
+	if value, ok := event.(domain.WallClockEvent); ok {
+		if timestamp := value.WallTime(); !timestamp.IsZero() {
 			envelope.Timestamp = timestamp
 		}
 	} else if value, ok := event.(interface{ GetTimestamp() time.Time }); ok {
@@ -102,7 +103,7 @@ func (h *PublisherHandler) envelope(event domain.Event, sequence uint64) domain.
 		}
 	} else if value, ok := event.(interface{ GetTimestamp() uint64 }); ok {
 		if timestamp := value.GetTimestamp(); timestamp != 0 {
-			envelope.Timestamp = time.Unix(0, int64(timestamp))
+			envelope.Timestamp = clock.MonoToWall(timestamp)
 		}
 	}
 	if value, ok := event.(interface{ GetPid() uint32 }); ok {

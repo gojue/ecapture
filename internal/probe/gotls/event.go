@@ -23,6 +23,7 @@ import (
 
 	"github.com/gojue/ecapture/v2/internal/domain"
 	"github.com/gojue/ecapture/v2/internal/errors"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 const (
@@ -166,11 +167,6 @@ func (e *GoTLSDataEvent) PerfMonoNs() uint64 {
 // GetTimestamp returns the event timestamp in nanoseconds.
 func (e *GoTLSDataEvent) GetTimestamp() uint64 {
 	return e.Timestamp
-}
-
-// GetTimestampTime returns the event timestamp as time.Time.
-func (e *GoTLSDataEvent) GetTimestampTime() time.Time {
-	return time.Unix(0, int64(e.Timestamp))
 }
 
 // GetPid returns the process ID.
@@ -357,4 +353,14 @@ func (e *GoTLSDataEvent) Validate() error {
 		return fmt.Errorf("data length %d is negative", e.DataLen)
 	}
 	return nil
+}
+
+// WallTime implements domain.WallClockEvent: the monotonic bpf timestamp
+// converted to wall-clock time. When the wire timestamp was zero, Decode
+// already stored wall-clock time in Timestamp, so it is not converted again.
+func (e *GoTLSDataEvent) WallTime() time.Time {
+	if e.BpfMonoNs == 0 {
+		return time.Unix(0, int64(e.Timestamp))
+	}
+	return clock.MonoToWall(e.BpfMonoNs)
 }

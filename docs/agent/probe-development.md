@@ -153,6 +153,12 @@ MySQL, and PostgreSQL return their raw `Timestamp`. A decoder without a
 qualifying prototype falls back to the ordinary reader and logs that reorder
 was ignored.
 
+For display and typed publishing, an event with a monotonic timestamp also
+implements `domain.WallClockEvent`: `WallTime()` converts it once through
+`pkg/util/clock.MonoToWall`. Text `String()`/`StringHex()` and the publisher's
+TextEvent `timestamp` (Unix seconds) use it. The pcapng handler keeps its own
+conversion of packet timestamps; never convert a value twice.
+
 Reorder is per reader/map, not a global timeline across maps. The bounded
 queue flushes under pressure and drains on reader exit; shutdown must join
 that final dispatch before closing handlers. Cover ordering, unsupported

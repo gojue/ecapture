@@ -22,6 +22,7 @@ import (
 
 	"github.com/gojue/ecapture/v2/internal/domain"
 	"github.com/gojue/ecapture/v2/internal/errors"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 const (
@@ -76,9 +77,10 @@ type TLSDataEvent struct {
 	Comm [TaskCommLen]byte `json:"comm"`
 }
 
-// GetTimestamp returns the event timestamp as time.Time
-func (e *TLSDataEvent) GetTimestamp() time.Time {
-	return time.Unix(0, int64(e.Timestamp))
+// WallTime implements domain.WallClockEvent: the monotonic bpf timestamp
+// converted to wall-clock time.
+func (e *TLSDataEvent) WallTime() time.Time {
+	return clock.MonoToWall(e.Timestamp)
 }
 
 // GetPID returns the process ID
@@ -179,7 +181,7 @@ func (e *TLSDataEvent) String() string {
 	}
 
 	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d}",
-		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen)
+		e.WallTime(), e.PID, e.TID, e.GetComm(), direction, e.DataLen)
 }
 
 // StringHex implements domain.Event interface - returns a hexadecimal representation
@@ -190,7 +192,7 @@ func (e *TLSDataEvent) StringHex() string {
 	}
 
 	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d, Data(hex): %x}",
-		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen, e.GetData())
+		e.WallTime(), e.PID, e.TID, e.GetComm(), direction, e.DataLen, e.GetData())
 }
 
 // Clone implements domain.Event interface

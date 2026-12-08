@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 const (
@@ -189,4 +191,10 @@ func (e *Event) IsTruncated() bool {
 // GetReturnValue returns the dispatch command return value
 func (e *Event) GetReturnValue() DispatchCommandReturn {
 	return e.Retval
+}
+
+// WallTime implements domain.WallClockEvent: the monotonic bpf timestamp
+// converted to wall-clock time.
+func (e *Event) WallTime() time.Time {
+	return clock.MonoToWall(e.Timestamp)
 }
