@@ -64,6 +64,14 @@ struct active_ssl_buf {
     u32 fd;
     u32 bio_type;
     const char* buf;
+    /*
+     * Nesting depth of SSL_read/SSL_write on this thread. OpenSSL re-enters
+     * these entry points from inside an outer call (the QUIC TLS layer pumps
+     * post-handshake data with SSL_read(inner_tls, NULL, 0); BIO_f_ssl chains
+     * call the inner SSL); only the outermost call carries the application
+     * buffer, so the args are recorded at depth 1 and emitted when it returns.
+     */
+    u32 depth;
 };
 
 struct tcp_fd_info {
@@ -272,6 +280,16 @@ static __always_inline int probe_entry_SSL(struct pt_regs* ctx, void *map, int b
     if (!passes_filter(ctx)) {
         return 0;
     }
+    u64 current_pid_tgid = bpf_get_current_pid_tgid();
+    struct active_ssl_buf *outer = bpf_map_lookup_elem(map, &current_pid_tgid);
+    if (outer != NULL) {
+        // Re-entered from inside an outer SSL_read/SSL_write on this thread:
+        // keep the outer (application) arguments and just count the nesting.
+        if (outer->depth < 0xffff) {
+            outer->depth++;
+        }
+        return 0;
+    }
 
     void *ssl = openssl_untag_user_pointer((const void *)PT_REGS_PARM1(ctx));
     u64 *ssl_ver_ptr;
@@ -300,7 +318,7 @@ static __always_inline int probe_entry_SSL(struct pt_regs* ctx, void *map, int b
     active_ssl_buf_t.version = ssl_version;
     active_ssl_buf_t.buf = buf;
     active_ssl_buf_t.bio_type = bio_type;
-    u64 current_pid_tgid = bpf_get_current_pid_tgid();
+    active_ssl_buf_t.depth = 1;
     bpf_map_update_elem(map, &current_pid_tgid, &active_ssl_buf_t, BPF_ANY);
     return 0;
 }
@@ -312,6 +330,12 @@ static __always_inline int probe_ret_SSL(struct pt_regs* ctx, void *map, enum ss
     u64 current_pid_tgid = bpf_get_current_pid_tgid();
 
     struct active_ssl_buf* active_ssl_buf_t = bpf_map_lookup_elem(map, &current_pid_tgid);
+    if (active_ssl_buf_t != NULL && active_ssl_buf_t->depth > 1) {
+        // Return of a nested call: the outer SSL_read/SSL_write is still in
+        // progress and owns the recorded arguments.
+        active_ssl_buf_t->depth--;
+        return 0;
+    }
     if (active_ssl_buf_t != NULL) {
         const char* buf;
         u32 fd = active_ssl_buf_t->fd;

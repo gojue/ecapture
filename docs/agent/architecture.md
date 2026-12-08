@@ -251,6 +251,12 @@ exact go-bindata key before a probe attempts to load it.
 - `pkg/event_processor` and `internal/output/encoders` are not in the live
   production event path. `pkg/event_processor` has a separate event interface
   and EventType ordering, so reconnecting it requires an explicit adapter.
+- OpenSSL `--model text --text-source hook` reads plaintext from
+  `SSL_read`/`SSL_write`. The per-thread argument maps carry a nesting depth:
+  OpenSSL re-enters `SSL_read` from inside an application call (QUIC pumps
+  post-handshake data with `SSL_read(inner, NULL, 0)`, `BIO_f_ssl` chains call
+  the inner SSL), so only the outermost call records arguments and only its
+  return emits an event. `test/kern` pins this contract.
 
 For changes to any of these areas, also read
 `probe-development.md` and `build-test.md` in this directory.
