@@ -171,26 +171,26 @@ func (e *TLSDataEvent) DecodeFromBytes(data []byte) error {
 	return nil
 }
 
-// String implements domain.Event interface - returns a human-readable representation
+// String implements domain.Event interface - returns a human-readable
+// representation, including the captured plaintext.
 func (e *TLSDataEvent) String() string {
-	direction := "read"
-	if e.IsWrite() {
-		direction = "write"
-	}
-
-	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d}",
-		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen)
+	return fmt.Sprintf("[%s] PID:%d TID:%d Comm:%s %s (%d bytes):\n%s",
+		e.GetTimestamp().Format("2006-01-02 15:04:05.000"),
+		e.PID, e.TID, e.GetComm(), e.direction(), e.DataLen, string(e.GetData()))
 }
 
 // StringHex implements domain.Event interface - returns a hexadecimal representation
 func (e *TLSDataEvent) StringHex() string {
-	direction := "read"
-	if e.IsWrite() {
-		direction = "write"
-	}
+	return fmt.Sprintf("[%s] PID:%d TID:%d Comm:%s %s (%d bytes, hex):\n%x",
+		e.GetTimestamp().Format("2006-01-02 15:04:05.000"),
+		e.PID, e.TID, e.GetComm(), e.direction(), e.DataLen, e.GetData())
+}
 
-	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d, Data(hex): %x}",
-		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen, e.GetData())
+func (e *TLSDataEvent) direction() string {
+	if e.IsWrite() {
+		return "WRITE"
+	}
+	return "READ"
 }
 
 // Clone implements domain.Event interface
