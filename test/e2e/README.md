@@ -228,6 +228,13 @@ sudo E2E_MODULES=gotls E2E_MODES='keylog pcapng' bash test/e2e/run_e2e.sh
 sudo E2E_MODES=text bash test/e2e/run_e2e.sh  # includes hook and pcapng text sources
 ```
 
+`sudo make e2e-monitor` runs the `monitor` suite (`linux/monitor_test.sh`):
+the initial scan must attach the running Go TLS fixture server, exec
+discovery must attach a fresh OpenSSL client (private libssl copy) and Go
+client, and the host-wide key log must decrypt the first TLS stream. It is
+not part of `run_e2e.sh`. The monitor is host-wide, so it may also attach to
+unrelated OpenSSL/Go processes on the runner.
+
 `make e2e` and `make e2e-basic` run the maintained Linux TLS matrix.
 `make e2e-advanced` adds the OpenSSL pcapng burst regression case; it does not
 select the separate non-TLS advanced cases.

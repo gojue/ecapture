@@ -341,8 +341,19 @@ func (p *BaseProbe) Context() context.Context {
 	return p.ctx
 }
 
-// StartPerfEventReader starts a perf event reader for the given map.
+// StartPerfEventReader starts a perf event reader for the given map using the
+// configured per-CPU buffer size.
 func (p *BaseProbe) StartPerfEventReader(em *ebpf.Map, decoder domain.EventDecoder) error {
+	size := 0
+	if p.config != nil {
+		size = p.config.GetPerCpuMapSize()
+	}
+	return p.StartPerfEventReaderWithSize(em, decoder, size)
+}
+
+// StartPerfEventReaderWithSize starts a perf event reader for the given map
+// with an explicit per-CPU buffer size in bytes.
+func (p *BaseProbe) StartPerfEventReaderWithSize(em *ebpf.Map, decoder domain.EventDecoder, perCPUBuffer int) error {
 	if em == nil {
 		return errors.New(errors.ErrCodeEBPFMapAccess, "eBPF map cannot be nil")
 	}
@@ -350,7 +361,7 @@ func (p *BaseProbe) StartPerfEventReader(em *ebpf.Map, decoder domain.EventDecod
 		return errors.New(errors.ErrCodeConfiguration, "event decoder cannot be nil")
 	}
 
-	mapSize := p.config.GetPerCpuMapSize()
+	mapSize := perCPUBuffer
 	rd, err := perf.NewReader(em, mapSize)
 	if err != nil {
 		return errors.NewEBPFAttachError(em.String(), err)

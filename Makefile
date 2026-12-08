@@ -353,6 +353,11 @@ e2e-gnutls:
 e2e-gotls:
 	bash ./test/e2e/gotls_e2e_test.sh
 
+# run monitor (process auto-discovery) e2e test
+.PHONY: e2e-monitor
+e2e-monitor:
+	bash ./test/e2e/linux/monitor_test.sh
+
 # run advanced TLS text mode tests
 .PHONY: e2e-tls-text-advanced
 e2e-tls-text-advanced:

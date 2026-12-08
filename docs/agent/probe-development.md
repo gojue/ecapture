@@ -201,6 +201,61 @@ Scripts under `utils/` can download and inspect upstream source or generate
 offset wrappers. Read them before use; they are not routine formatting or
 validation commands.
 
+## Monitor / auto-discovery
+
+`ecapture monitor` attaches keylog uprobes to every process that uses a
+supported TLS stack instead of one named library or binary. It reuses the
+standalone assets and decoders and only adds the exec watcher
+`kern/monitor_kern.c`. It does not declare `manager.Probe` attachments; each
+stack is an engine with this lifecycle:
+
+- detect: `classifyWith` picks stacks from `/proc/<pid>/maps` (`libssl.so`
+  for OpenSSL/BoringSSL) and from the executable ELF (`.gopclntab` for Go).
+  `sourceFor` picks the mapped file per stack and `detectorFor` resolves its
+  asset, version and hooks through the exported module helpers
+  (`openssl.DetectKeylogLibrary`, `gotls.DetectKeylogAddr`). The OpenSSL
+  hooks mirror `setupManagerKeyLog` (`opensslHooks`); keep them in sync;
+- load: `loadedEngine.load` selects one asset per `(stack, asset)` through
+  `SelectBytecode`, loads the whole collection with the shared constant
+  editors, resolves the master-secret map and the module decoder
+  (`openssl.NewKeylogDecoder`, `gotls.NewKeylogDecoder`) and starts one perf
+  reader with `StartPerfEventReaderWithSize(--engine-mapsize)`;
+- attach: `loadedEngine.attach` opens the target with `link.OpenExecutable`
+  and adds `Uprobe`/`Uretprobe` links to the already loaded programs. A
+  target without identity is rejected; a target for which no hook produced a
+  link is not marked, so a later discovery retries it;
+- purge and close: with `--rescan-interval > 0`, attachments that no live
+  process mapped for two consecutive rescans are closed; `Close` joins the
+  discovery goroutine, then closes every link and engine before
+  `BaseProbe.Close`.
+
+File identity rules:
+
+- Targets are identified by `fileID{Dev, Ino}` from `/proc/<pid>/maps`
+  (`file_inode(vma->vm_file)`), the inode the uprobe attaches to. On
+  overlayfs it is the real layer inode, shared by every container using the
+  same image layer. Never compare it with `stat()`'s `st_dev`, and never key
+  attachments or caches by path or pid: btrfs subvolumes and overlayfs report
+  a different `st_dev` for the same file.
+- `resolveTargetPath` attaches through the host path only when two `stat()`
+  results (host path and `/proc/<pid>/root` + path) are the same file;
+  otherwise it attaches through the process root. Mappings marked
+  ` (deleted)` are skipped.
+- `detectCache` (by stack and identity) and `classifyCache` (by executable
+  identity) are bounded at 4096 entries; errors expire after 60 s,
+  negatives after 10 min, positives last until their attachment is purged.
+
+The exec tracepoint fires before `ld.so` maps the shared libraries, so a live
+process with no classified stack is retried after 100 ms, 500 ms and 2 s (at
+most 4096 pending retries). Libraries loaded later with `dlopen()`, and exec
+events lost to a full perf ring (logged with `lost_samples`), are only
+recovered by `--rescan-interval`. The exec watcher reports the pid from the
+initial PID namespace, so the monitor must read the host's `/proc`.
+
+The monitor is excluded from Android builds (`cli/cmd/monitor.go` is
+`!ecap_android` and `kern/monitor` is in the non-Android target list); its
+procfs and exec-tracking assumptions have not been validated there.
+
 ## Change a CLI or configuration field
 
 Trace the full path:

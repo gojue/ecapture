@@ -33,6 +33,7 @@ const (
 	ProbeTypeGnuTLS   ProbeType = "GnuTLS"
 	ProbeTypeNSPR     ProbeType = "NSPR"
 	ProbeTypeGoTLS    ProbeType = "GoTLS"
+	ProbeTypeMonitor  ProbeType = "Monitor"
 )
 
 // ProbeFactory defines the interface for creating probes.

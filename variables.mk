@@ -345,6 +345,7 @@ ifeq ($(ANDROID),0)
 	TARGETS += kern/nspr
 	TARGETS += kern/mysqld
 	TARGETS += kern/postgres
+	TARGETS += kern/monitor
 endif
 
 

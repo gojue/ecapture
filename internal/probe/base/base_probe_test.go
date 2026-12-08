@@ -214,3 +214,13 @@ func (m *mockCloser) Close() error {
 	m.closed = true
 	return nil
 }
+
+func TestStartPerfEventReaderRejectsNilInputs(t *testing.T) {
+	probe := NewBaseProbe("test-perf")
+	if err := probe.StartPerfEventReader(nil, nil); err == nil {
+		t.Error("StartPerfEventReader(nil map): want error")
+	}
+	if err := probe.StartPerfEventReaderWithSize(nil, nil, 256*1024); err == nil {
+		t.Error("StartPerfEventReaderWithSize(nil map): want error")
+	}
+}

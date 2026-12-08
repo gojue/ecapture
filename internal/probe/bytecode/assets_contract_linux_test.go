@@ -17,5 +17,6 @@ func probeAssetContracts() []probeAssetContract {
 		// Keep this exact base name so non-CO-RE resolution is permanently
 		// asserted as bytecode/postgres_kern_noncore.o.
 		{probe: "postgres", baseName: "bytecode/postgres_kern.o"},
+		{probe: "monitor", baseName: "bytecode/monitor_kern.o"},
 	}
 }

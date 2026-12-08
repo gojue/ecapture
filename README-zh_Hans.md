@@ -121,12 +121,13 @@ Host: example.com
 
 ## 模块介绍
 
-Linux 版本包含以下 8 个模块。Android 版本包含 `tls`、`gotls` 和 `bash`。
+Linux 版本包含以下 9 个模块。Android 版本包含 `tls`、`gotls` 和 `bash`。
 
 * bash：捕获在交互式 Bash 会话中输入的命令
 * zsh：捕获在交互式 Zsh 会话中输入的命令
 * gnutls：捕获基于 GnuTLS 加密通信的明文内容
 * gotls：捕获 Go 语言程序中基于内置 TLS/HTTPS 实现的明文通信
+* monitor：自动发现使用 OpenSSL/BoringSSL 或 Go TLS 的进程，并将它们的 TLS 会话密钥写入同一个密钥日志（仅 keylog）
 * mysqld：捕获 MySQL 查询语句，支持 MySQL 5.6 / 5.7 / 8.0 及 MariaDB
 * nspr（别名 `nss`）：捕获通过 NSPR 读写的数据
 * postgres：捕获 PostgreSQL 10 及以上版本中通过简单查询协议发送的 SQL
@@ -285,6 +286,17 @@ sudo ecapture gotls --elfpath=/path/to/go-client
 ```shell
 ecapture gotls -h
 ```
+
+### Monitor 模块
+
+`monitor` 不针对单个库或程序。它监听进程 exec 事件并扫描已运行的进程，识别每个进程使用的 TLS 协议栈，自动挂载对应的 keylog uprobe，为整台主机写入一个 NSS 密钥日志：
+
+```shell
+sudo ecapture monitor -k host.keys
+sudo ecapture monitor -k host.keys --rescan-interval 30
+```
+
+它只捕获会话密钥（不捕获明文，也不生成 pcapng）。请在主机 PID 命名空间中运行。进程启动后通过 `dlopen()` 加载的库由 `--rescan-interval` 发现；静态链接的 OpenSSL 无法识别。详见 `ecapture monitor -h`。
 
 ### 其他模块
 

@@ -33,6 +33,7 @@ import (
 	bashProbe "github.com/gojue/ecapture/v2/internal/probe/bash"
 	gnutlsProbe "github.com/gojue/ecapture/v2/internal/probe/gnutls"
 	gotlsProbe "github.com/gojue/ecapture/v2/internal/probe/gotls"
+	monitorProbe "github.com/gojue/ecapture/v2/internal/probe/monitor"
 	mysqlProbe "github.com/gojue/ecapture/v2/internal/probe/mysql"
 	nsprProbe "github.com/gojue/ecapture/v2/internal/probe/nspr"
 	opensslProbe "github.com/gojue/ecapture/v2/internal/probe/openssl"
@@ -172,6 +173,14 @@ func TestEveryCobraCommandAppliesCommonConfig(t *testing.T) {
 			run: func() error {
 				nsprConfig = nsprProbe.NewConfig()
 				return nssCommandFunc(nssCmd, nil)
+			},
+		},
+		{
+			name:      "monitor",
+			probeType: factory.ProbeTypeMonitor,
+			run: func() error {
+				monitorConfig = monitorProbe.NewConfig()
+				return monitorCommandFunc(monitorCmd, nil)
 			},
 		},
 	}

@@ -248,6 +248,12 @@ verification matrix live in `docs/agent/build-test.md`.
 - HTTP reload retains the running probe type, validates a candidate before
   switching, and acknowledges success only after the new generation starts.
 - Probe registration currently discards duplicate-registration errors.
+- The `monitor` identifies attach targets by `fileID{Dev, Ino}` taken from
+  `/proc/<pid>/maps`, never by path, pid, or `stat()`'s `st_dev`. The exec
+  event fires before `ld.so` maps libraries, so a live process with no
+  classified TLS stack is retried after 100 ms, 500 ms, and 2 s; libraries
+  `dlopen()`ed later are found only by `--rescan-interval`. Details in
+  `docs/agent/probe-development.md`.
 - Every probe uses the shared bytecode selector. `--btf=0` resolves kernel BTF
   once per process, while explicit modes fail when the linked asset set cannot
   satisfy them. Generated non-CO-RE objects use `*_kern_noncore.o`.

@@ -47,9 +47,20 @@ concurrent probe use begins.
 | `zsh` | `internal/probe/zsh` | `kern/zsh_kern.c` | Non-Android |
 | `mysqld` | `internal/probe/mysql` | `kern/mysqld_kern.c` | MySQL/MariaDB queries; non-Android |
 | `postgres` | `internal/probe/postgres` | `kern/postgres_kern.c` | PostgreSQL queries; non-Android |
+| `monitor` | `internal/probe/monitor` | `kern/monitor_kern.c` plus the keylog programs of the TLS assets | Process auto-discovery; keylog only; non-Android |
 
 With `ANDROID=1`, `variables.mk` keeps BoringSSL/OpenSSL, GoTLS, and Bash
-targets and excludes zsh, GnuTLS, NSPR, MySQL, and PostgreSQL.
+targets and excludes zsh, GnuTLS, NSPR, MySQL, PostgreSQL, and monitor.
+
+The `monitor` probe does not declare `manager.Probe` attachments. It owns an
+exec watcher (`tracepoint/sched/sched_process_exec` in `monitor_kern.o`,
+reporting pids on the `monitor_events` perf map), one lazily loaded engine per
+`(stack, asset)` that reuses a standalone TLS asset and its master-secret map
+and decoder, and per-engine uprobe links keyed by the attached file's
+`fileID{Dev, Ino}` from `/proc/<pid>/maps`. Discovery (exec events, delayed
+retries, the optional rescan ticker) runs on one goroutine; every captured
+secret goes through the shared keylog handler. See the monitor section of
+`probe-development.md`.
 
 ## Repository map
 
@@ -243,6 +254,8 @@ exact go-bindata key before a probe attempts to load it.
   destination/rotation fields, including explicit empty/zero values. Startup
   output destinations are borrowed runtime dependencies and cannot be replaced
   through HTTP.
+- The `monitor` probe has no HTTP config factory, so runtime reload through
+  `--config-listen` is not available for it.
 - Event rotation CLI options are removed. Truncate size still has no current
   production consumer.
 - Bytecode selection is process-stable: `--btf=0` uses cached kernel BTF

@@ -116,12 +116,13 @@ Host: example.com
 
 ## Modules
 
-Linux builds include all eight modules below. Android builds include `tls`, `gotls`, and `bash`.
+Linux builds include all nine modules below. Android builds include `tls`, `gotls`, and `bash`.
 
 * bash: captures bash commands
 * zsh: captures zsh commands
 * gnutls: captures plaintext from GnuTLS libraries without needing a CA certificate
 * gotls: captures plaintext communication from Go programs using TLS/HTTPS
+* monitor: discovers processes that use OpenSSL/BoringSSL or Go TLS and writes all their TLS session keys to one key log (keylog only)
 * mysqld: captures SQL queries from MySQL 5.6/5.7/8.0 and MariaDB
 * nspr (alias `nss`): captures data read and written through NSPR
 * postgres: captures SQL sent through the simple query protocol on PostgreSQL 10 and later
@@ -299,6 +300,23 @@ Step 2:
 ```shell
 ecapture gotls -h
 ```
+
+### Monitor module
+
+`monitor` does not target one library or binary. It watches process exec
+events, scans the processes already running, detects which TLS stack each one
+uses and attaches the matching keylog uprobes, writing one NSS key log for the
+whole host:
+
+```shell
+sudo ecapture monitor -k host.keys
+sudo ecapture monitor -k host.keys --rescan-interval 30
+```
+
+It captures session keys only (no plaintext or pcapng). Run it in the host PID
+namespace. Libraries loaded with `dlopen()` after a process starts are found
+by `--rescan-interval`; statically linked OpenSSL is not detected. See
+`ecapture monitor -h`.
 
 ### Other modules
 
