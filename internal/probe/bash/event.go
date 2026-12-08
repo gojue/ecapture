@@ -92,6 +92,14 @@ func (e *Event) StringHex() string {
 		e.Pid, e.Uid, commToString(e.Comm[:]), e.ReturnValue, hexData)
 }
 
+// TruncatePayload clamps the accumulated command text to max bytes (--tsize).
+func (e *Event) TruncatePayload(max uint64) {
+	if max == 0 || uint64(len(e.AllLines)) <= max {
+		return
+	}
+	e.AllLines = e.AllLines[:max]
+}
+
 // Clone creates a new instance of the event.
 func (e *Event) Clone() domain.Event {
 	return &Event{}

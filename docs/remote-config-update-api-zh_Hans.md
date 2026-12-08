@@ -61,7 +61,7 @@ text 模式使用 `pcapng` 数据源时，两种文件均可选。
 | `perf_reorder`、`perf_reorder_lag_ms` | boolean、无符号整数 | reader 支持的重排选项 |
 
 `byte_code_file_mode` 通常保留 factory 默认值，必须与内嵌资产一致。
-`truncate_size` 当前没有生产消费者。
+`truncate_size` 限制每条文本记录中捕获载荷的字节数（0 表示不限制）；它不作用于 keylog 或 pcapng 输出。
 
 | 模块 | 字段 | 定义 |
 | --- | --- | --- |

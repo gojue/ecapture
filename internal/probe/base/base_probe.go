@@ -61,6 +61,7 @@ type BaseProbe struct {
 	isRunning    atomic.Bool
 	readers      []io.Closer
 	readerLoopsW sync.WaitGroup // perf/ringbuf read goroutines; see GoReaderLoop
+	truncateSize uint64         // --tsize payload clamp, text mode only (0 disables)
 }
 
 // NewBaseProbe creates a new BaseProbe instance.
@@ -84,6 +85,11 @@ func (p *BaseProbe) Initialize(ctx context.Context, cfg domain.Configuration) er
 
 	p.ctx, p.cancel = context.WithCancelCause(ctx)
 	p.config = cfg
+
+	// --tsize clamps captured payload data in text mode before dispatch.
+	if usesTextOutput(cfg) {
+		p.truncateSize = cfg.GetTruncateSize()
+	}
 
 	// CLI and probes borrow one process-lifetime operational logger graph.
 	p.logger = logger.New(os.Stderr, p.config.GetDebug()).WithProbe(p.name)
@@ -456,6 +462,7 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
+		p.applyPayloadTruncation(event)
 		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
 
 		if mn, ok := domain.AsMonoNsEvent(event); ok {
@@ -482,6 +489,18 @@ func (p *BaseProbe) preprocessEvent(decoder domain.EventDecoder, event domain.Ev
 		p.logger.Warn().Err(err).Msg("Failed to preprocess event")
 	}
 	return false
+}
+
+// applyPayloadTruncation clamps captured payload data to the configured --tsize
+// limit before dispatch. It is a no-op outside text mode and when no limit is
+// configured.
+func (p *BaseProbe) applyPayloadTruncation(event domain.Event) {
+	if p.truncateSize == 0 {
+		return
+	}
+	if truncatable, ok := event.(domain.TruncatablePayload); ok {
+		truncatable.TruncatePayload(p.truncateSize)
+	}
 }
 
 func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder domain.EventDecoder, lagNs uint64) {
@@ -532,6 +551,7 @@ func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder 
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
+		p.applyPayloadTruncation(event)
 		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
 
 		mn, ok := domain.AsMonoNsEvent(event)
@@ -604,6 +624,7 @@ func (p *BaseProbe) ringbufEventLoop(rd *ringbuf.Reader, em *ebpf.Map, decoder d
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
+		p.applyPayloadTruncation(event)
 
 		if err := p.dispatcher.Dispatch(event); err != nil && !errors.IsPipelineError(err) {
 			p.logger.Warn().Err(err).Msg("Failed to dispatch event")

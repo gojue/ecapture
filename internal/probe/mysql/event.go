@@ -166,6 +166,14 @@ func (e *Event) GetComm() string {
 	return unix.ByteSliceToString(e.Comm[:])
 }
 
+// TruncatePayload clamps the captured SQL query to max bytes (--tsize).
+func (e *Event) TruncatePayload(max uint64) {
+	if max == 0 || e.Len <= max {
+		return
+	}
+	e.Len = max
+}
+
 // GetQuery returns the SQL query string
 func (e *Event) GetQuery() string {
 	return unix.ByteSliceToString(e.Query[:e.Len])

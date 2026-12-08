@@ -72,6 +72,14 @@ type EventHandler interface {
 	Writer() writers.OutputWriter
 }
 
+// TruncatablePayload is implemented by events that carry captured payload data
+// and can clamp it to a maximum length. BaseProbe applies the --tsize limit
+// through this interface before dispatch, so every consumer sees the same
+// truncated payload. A max of zero leaves the payload untouched.
+type TruncatablePayload interface {
+	TruncatePayload(max uint64)
+}
+
 // EventDispatcher manages event distribution to registered handlers.
 type EventDispatcher interface {
 	// Register adds an event handler to the dispatcher.

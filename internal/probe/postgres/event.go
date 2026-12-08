@@ -131,6 +131,14 @@ func (e *Event) Clone() domain.Event {
 	return clone
 }
 
+// TruncatePayload clamps the captured SQL query to max bytes (--tsize).
+func (e *Event) TruncatePayload(max uint64) {
+	if max == 0 || max >= uint64(len(e.Query)) {
+		return
+	}
+	e.Query[max] = 0
+}
+
 // GetQuery returns the SQL query string
 func (e *Event) GetQuery() string {
 	return unix.ByteSliceToString(e.Query[:])

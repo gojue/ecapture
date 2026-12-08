@@ -303,6 +303,14 @@ func (e *Event) GetData() []byte {
 	return e.Data[:e.DataLen]
 }
 
+// TruncatePayload clamps the captured TLS payload to max bytes (--tsize).
+func (e *Event) TruncatePayload(max uint64) {
+	if max == 0 || e.DataLen <= 0 || uint64(e.DataLen) <= max {
+		return
+	}
+	e.DataLen = int32(max)
+}
+
 // GetDataLen returns the length of the TLS data.
 func (e *Event) GetDataLen() uint32 {
 	if e.DataLen < 0 {

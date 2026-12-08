@@ -243,8 +243,12 @@ exact go-bindata key before a probe attempts to load it.
   destination/rotation fields, including explicit empty/zero values. Startup
   output destinations are borrowed runtime dependencies and cannot be replaced
   through HTTP.
-- Event rotation CLI options are removed. Truncate size still has no current
-  production consumer.
+- Event rotation CLI options are removed. `--tsize` (`truncate_size`) limits
+  captured payload bytes per text record (0 disables). Hook-based text events
+  are clamped before dispatch through `domain.TruncatablePayload`; the pcapng
+  text source truncates the decrypted data of each SDK message before
+  formatting, keeping its untruncated `original_length`. Keylog secrets and
+  pcapng packets are never truncated.
 - Bytecode selection is process-stable: `--btf=0` uses cached kernel BTF
   detection, `1` requires CO-RE, and `2` requires non-CO-RE. Explicit requests
   fail rather than switching when the current binary lacks that asset mode.

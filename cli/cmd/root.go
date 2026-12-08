@@ -157,7 +157,7 @@ func init() {
 	rootCmd.PersistentFlags().StringArrayVar(&globalConf.Outputs, "output", nil, "Repeat for each `destination`. Use stdout (default) or stderr for text, or a file/FIFO path, file:///path, or tcp://host:port for JSON Lines. In keylog and pcapng modes, output files receive only runtime logs.")
 	rootCmd.PersistentFlags().StringVar(&globalConf.ConfigListen, "config-listen", "", "Listen on `host:port` for HTTP configuration updates (disabled by default)")
 	rootCmd.PersistentFlags().StringVar(&globalConf.StreamListen, "stream-listen", "", "Serve Protobuf v2 subscriptions at `ws://host:port/path` using the ecapture.v2 WebSocket subprotocol (disabled by default)")
-	rootCmd.PersistentFlags().Uint64VarP(&globalConf.TruncateSize, "tsize", "t", defaultTruncateSize, "Text truncation limit in `bytes` (currently unused)")
+	rootCmd.PersistentFlags().Uint64VarP(&globalConf.TruncateSize, "tsize", "t", defaultTruncateSize, "Limit the captured payload of each text-mode record to `bytes` (0 disables; keylog and pcapng output are never truncated)")
 	rootCmd.SilenceUsage = true
 }
 

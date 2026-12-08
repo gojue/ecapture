@@ -43,13 +43,16 @@ import (
 )
 
 // Register installs the low-latency packet handler and its borrowed DSB
-// keylog adapter on one probe dispatcher.
-func Register(ctx context.Context, fail func(error), dispatcher domain.EventDispatcher, ifName, filter string, logger *logger.Logger, eventAddr, pcapAddr string, rotation *writers.RotateConfig, eventSinks []domain.CapturedEventSink, suppressDefaultText bool, options types.DecryptOptions, appendArtifacts ...bool) error {
+// keylog adapter on one probe dispatcher. A non-zero truncateSize (--tsize)
+// limits the decrypted bytes shown in each text record.
+func Register(ctx context.Context, fail func(error), dispatcher domain.EventDispatcher, ifName, filter string, logger *logger.Logger, eventAddr, pcapAddr string, rotation *writers.RotateConfig, eventSinks []domain.CapturedEventSink, suppressDefaultText bool, options types.DecryptOptions, truncateSize uint64, appendArtifacts ...bool) error {
 	options.OnDiagnostic = diagnosticLogger(logger)
 	sink, err := newSink(ctx, fail, eventAddr, pcapAddr, rotation, eventSinks, suppressDefaultText, options, decryptor.DecryptPcapngStreamWithOptions, appendArtifacts...)
 	if err != nil {
 		return err
 	}
+	// Set before the packet handler is registered, so before any input.
+	sink.SetTruncateSize(truncateSize)
 
 	packetHandler, err := handlers.NewLowLatencyPcapngHandler(sink, ifName, filter, logger)
 	if err != nil {
@@ -90,6 +93,9 @@ type Sink struct {
 	closeOnce  sync.Once
 	closeErr   error
 	sequence   atomic.Uint64
+	// truncateSize limits the decrypted bytes formatted into each text
+	// record (--tsize); zero disables it.
+	truncateSize atomic.Uint64
 }
 
 const shutdownTimeout = 5 * time.Second
@@ -153,7 +159,7 @@ func newSink(parent context.Context, fail func(error), eventAddr, pcapAddr strin
 			if err := sink.Err(); err != nil {
 				return err
 			}
-			payload, err := formatMessage(packet)
+			payload, err := formatMessage(truncatePacket(packet, sink.truncateSize.Load()))
 			if err != nil {
 				return err
 			}
@@ -225,6 +231,22 @@ func messageEnvelope(packet *types.DecryptedPacket, formatted []byte, sequence u
 }
 
 func (s *Sink) Name() string { return "decrypt-pcapng-stream" }
+
+// SetTruncateSize limits the decrypted bytes formatted into each text record
+// (--tsize). Zero disables truncation. The record's original length still
+// reports the untruncated size.
+func (s *Sink) SetTruncateSize(size uint64) { s.truncateSize.Store(size) }
+
+// truncatePacket returns packet, or a shallow copy whose Data is limited to
+// size bytes. The SDK-owned packet is never modified.
+func truncatePacket(packet *types.DecryptedPacket, size uint64) *types.DecryptedPacket {
+	if size == 0 || uint64(len(packet.Data)) <= size {
+		return packet
+	}
+	truncated := *packet
+	truncated.Data = packet.Data[:size]
+	return &truncated
+}
 
 // Fail latches one terminal cause and interrupts both ends without acquiring
 // writeMu. It is also called by the pcapng session on encoder/flush failures.

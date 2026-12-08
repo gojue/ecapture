@@ -24,6 +24,73 @@ import (
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
 )
 
+// truncateTestConfig is a minimal configuration that also selects a capture
+// mode, so tests can exercise the text-only --tsize gate.
+type truncateTestConfig struct {
+	*config.BaseConfig
+	mode string
+}
+
+func (c *truncateTestConfig) GetCaptureMode() string { return c.mode }
+
+// truncatableTestEvent records the last truncation limit applied by BaseProbe.
+type truncatableTestEvent struct {
+	truncatedTo uint64
+}
+
+func (e *truncatableTestEvent) DecodeFromBytes([]byte) error { return nil }
+func (e *truncatableTestEvent) String() string               { return "" }
+func (e *truncatableTestEvent) StringHex() string            { return "" }
+func (e *truncatableTestEvent) Clone() domain.Event          { return &truncatableTestEvent{} }
+func (e *truncatableTestEvent) Type() domain.EventType       { return domain.EventTypeOutput }
+func (e *truncatableTestEvent) UUID() string                 { return "truncatable-test" }
+func (e *truncatableTestEvent) Validate() error              { return nil }
+func (e *truncatableTestEvent) TruncatePayload(max uint64)   { e.truncatedTo = max }
+
+func TestBaseProbeTruncateSizeTextModeOnly(t *testing.T) {
+	keylogCfg := &truncateTestConfig{BaseConfig: config.NewBaseConfig(), mode: "keylog"}
+	keylogCfg.TruncateSize = 128
+	keylogProbe := NewBaseProbe("test-keylog")
+	if err := keylogProbe.Initialize(context.Background(), keylogCfg); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+	defer func() { _ = keylogProbe.Close() }()
+	if keylogProbe.truncateSize != 0 {
+		t.Fatalf("truncateSize = %d, want 0 in keylog mode", keylogProbe.truncateSize)
+	}
+
+	textCfg := &truncateTestConfig{BaseConfig: config.NewBaseConfig(), mode: "text"}
+	textCfg.TruncateSize = 64
+	textProbe := NewBaseProbe("test-text")
+	if err := textProbe.Initialize(context.Background(), textCfg); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+	defer func() { _ = textProbe.Close() }()
+	if textProbe.truncateSize != 64 {
+		t.Fatalf("truncateSize = %d, want 64 in text mode", textProbe.truncateSize)
+	}
+}
+
+func TestBaseProbeApplyPayloadTruncation(t *testing.T) {
+	probe := NewBaseProbe("test-probe")
+
+	// Disabled: nothing is touched.
+	event := &truncatableTestEvent{}
+	probe.applyPayloadTruncation(event)
+	if event.truncatedTo != 0 {
+		t.Fatalf("truncatedTo = %d, want 0 when --tsize is disabled", event.truncatedTo)
+	}
+
+	probe.truncateSize = 32
+	probe.applyPayloadTruncation(event)
+	if event.truncatedTo != 32 {
+		t.Fatalf("truncatedTo = %d, want 32", event.truncatedTo)
+	}
+
+	// Events without payload data are ignored.
+	probe.applyPayloadTruncation(&fakePlainEvent{})
+}
+
 func TestNewBaseProbe(t *testing.T) {
 	probe := NewBaseProbe("test-probe")
 	if probe == nil {

@@ -360,7 +360,7 @@ func (p *failedPipelineProbe) Start(ctx context.Context) error {
 	}
 	d := recordingDispatcher{EventDispatcher: p.Dispatcher(), sink: &p.sink}
 	deps := p.Config().(*config.BaseConfig).RuntimeOutput
-	if err := decrypt.Register(p.Context(), p.Fail, d, "lo", "", p.Logger(), "", "", nil, deps.EventSinks, true, types.DecryptOptions{}); err != nil {
+	if err := decrypt.Register(p.Context(), p.Fail, d, "lo", "", p.Logger(), "", "", nil, deps.EventSinks, true, types.DecryptOptions{}, 0); err != nil {
 		return err
 	}
 	reader, writer := io.Pipe()

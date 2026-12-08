@@ -70,7 +70,8 @@ and [CommonConfig](../internal/config/common.go):
 | `perf_reorder`, `perf_reorder_lag_ms` | boolean, unsigned integer | Supported reader reorder settings |
 
 Leave `byte_code_file_mode` at its factory default unless matching the embedded
-asset mode deliberately. `truncate_size` has no production consumer.
+asset mode deliberately. `truncate_size` limits the captured payload bytes of
+each text record (0 disables); it never applies to keylog or pcapng output.
 
 | Module | Fields | Definition |
 | --- | --- | --- |

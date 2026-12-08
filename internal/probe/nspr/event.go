@@ -81,6 +81,14 @@ func (e *TLSDataEvent) GetTimestamp() time.Time {
 	return time.Unix(0, int64(e.Timestamp))
 }
 
+// TruncatePayload clamps the captured TLS payload to max bytes (--tsize).
+func (e *TLSDataEvent) TruncatePayload(max uint64) {
+	if max == 0 || e.DataLen <= 0 || uint64(e.DataLen) <= max {
+		return
+	}
+	e.DataLen = int32(max)
+}
+
 // GetPID returns the process ID
 func (e *TLSDataEvent) GetPID() uint32 {
 	return e.PID

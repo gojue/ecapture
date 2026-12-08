@@ -286,7 +286,7 @@ func (p *Probe) setupManagerPcapNG() error {
 			eventSinks = runtime.EventSinks
 			suppressDefaultText = runtime.SuppressDefaultText
 		}
-		return decrypt.Register(p.Context(), p.Fail, p.Dispatcher(), p.config.Ifname, p.config.PcapFilter, p.Logger(), p.config.GetEventCollectorAddr(), p.config.PcapFile, writers.NewRotateConfig(p.config.GetEventRotation()), eventSinks, suppressDefaultText, p.config.DecryptOptions(), p.config.GetRuntimeOutput() != nil && p.config.GetRuntimeOutput().AppendArtifacts)
+		return decrypt.Register(p.Context(), p.Fail, p.Dispatcher(), p.config.Ifname, p.config.PcapFilter, p.Logger(), p.config.GetEventCollectorAddr(), p.config.PcapFile, writers.NewRotateConfig(p.config.GetEventRotation()), eventSinks, suppressDefaultText, p.config.DecryptOptions(), p.config.GetTruncateSize(), p.config.GetRuntimeOutput() != nil && p.config.GetRuntimeOutput().AppendArtifacts)
 	}
 
 	pcapSink, err := writers.NewWriterFactory().CreateEventSink(writers.EventSinkOptions{
