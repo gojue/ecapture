@@ -154,9 +154,11 @@ qualifying prototype falls back to the ordinary reader and logs that reorder
 was ignored.
 
 Reorder is per reader/map, not a global timeline across maps. The bounded
-queue flushes under pressure and drains on reader exit; shutdown must join
-that final dispatch before closing handlers. Cover ordering, unsupported
-decoders, and shutdown drain when changing this path.
+queue flushes under pressure, drains after the lag window when the reader goes
+idle (a read deadline is armed while events are pending), and drains on reader
+exit; shutdown must join that final dispatch before closing handlers. Cover
+ordering, unsupported decoders, idle drain, and shutdown drain when changing
+this path.
 
 ### Stop and close
 

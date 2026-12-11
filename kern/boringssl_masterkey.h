@@ -42,7 +42,9 @@ struct mastersecret_bssl_t {
     // TLS 1.3
     u32 hash_len;
 
-    // ????
+    // bssl::SSL_HANDSHAKE::early_traffic_secret_ is the real TLS 1.3 0-RTT client traffic
+    // secret (BoringSSL logs it as CLIENT_EARLY_TRAFFIC_SECRET), not the HKDF Early Secret.
+    // It stays zero unless early data was offered, so it is exported unchanged.
     u8 early_traffic_secret_[EVP_MAX_MD_SIZE];
     u8 client_handshake_secret_[EVP_MAX_MD_SIZE];
     u8 server_handshake_secret_[EVP_MAX_MD_SIZE];

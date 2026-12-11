@@ -87,17 +87,17 @@ func (e *MasterSecretEvent) DecodeFromBytes(data []byte) error {
 
 // String returns a human-readable representation of the event.
 func (e *MasterSecretEvent) String() string {
-	label := string(e.Label[:e.LabelLen])
-	clientRandomHex := hex.EncodeToString(e.ClientRandom[:e.ClientRandomLen])
+	label := e.GetLabel()
+	clientRandomHex := hex.EncodeToString(e.GetClientRandom())
 	return fmt.Sprintf("Label: %s, ClientRandom: %s",
 		label, clientRandomHex)
 }
 
 // StringHex returns a hexadecimal representation of the event.
 func (e *MasterSecretEvent) StringHex() string {
-	label := string(e.Label[:e.LabelLen])
-	clientRandom := hex.EncodeToString(e.ClientRandom[:e.ClientRandomLen])
-	secret := hex.EncodeToString(e.Secret[:e.SecretLen])
+	label := e.GetLabel()
+	clientRandom := hex.EncodeToString(e.GetClientRandom())
+	secret := hex.EncodeToString(e.GetSecret())
 	return fmt.Sprintf("Label:%s, ClientRandom:%s, Secret:%s",
 		label, clientRandom, secret)
 }
@@ -114,20 +114,20 @@ func (e *MasterSecretEvent) Type() domain.EventType {
 
 // UUID returns a unique identifier for this event.
 func (e *MasterSecretEvent) UUID() string {
-	clientRandom := hex.EncodeToString(e.ClientRandom[:e.ClientRandomLen])
+	clientRandom := hex.EncodeToString(e.GetClientRandom())
 	return fmt.Sprintf("master_secret_%s", clientRandom)
 }
 
 // Validate checks if the event data is valid.
 func (e *MasterSecretEvent) Validate() error {
-	if e.LabelLen > 32 {
-		return fmt.Errorf("label length %d exceeds maximum 32", e.LabelLen)
+	if int(e.LabelLen) > len(e.Label) {
+		return fmt.Errorf("label length %d exceeds maximum %d", e.LabelLen, len(e.Label))
 	}
-	if e.ClientRandomLen > 64 {
-		return fmt.Errorf("client random length %d exceeds maximum 64", e.ClientRandomLen)
+	if int(e.ClientRandomLen) > len(e.ClientRandom) {
+		return fmt.Errorf("client random length %d exceeds maximum %d", e.ClientRandomLen, len(e.ClientRandom))
 	}
-	if e.SecretLen > 64 {
-		return fmt.Errorf("secret length %d exceeds maximum 64", e.SecretLen)
+	if int(e.SecretLen) > len(e.Secret) {
+		return fmt.Errorf("secret length %d exceeds maximum %d", e.SecretLen, len(e.Secret))
 	}
 	return nil
 }
@@ -144,17 +144,17 @@ func (e *MasterSecretEvent) GetPid() uint32 {
 
 // GetLabel returns the TLS key label
 func (e *MasterSecretEvent) GetLabel() string {
-	return string(e.Label[:e.LabelLen])
+	return string(e.Label[:min(int(e.LabelLen), len(e.Label))])
 }
 
 // GetClientRandom returns the client random bytes
 func (e *MasterSecretEvent) GetClientRandom() []byte {
-	return e.ClientRandom[:e.ClientRandomLen]
+	return e.ClientRandom[:min(int(e.ClientRandomLen), len(e.ClientRandom))]
 }
 
 // GetSecret returns the secret key material
 func (e *MasterSecretEvent) GetSecret() []byte {
-	return e.Secret[:e.SecretLen]
+	return e.Secret[:min(int(e.SecretLen), len(e.Secret))]
 }
 
 // Compatibility methods for KeylogHandler interface (OpenSSL-style)
