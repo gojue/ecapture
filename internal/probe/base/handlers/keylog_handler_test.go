@@ -437,7 +437,7 @@ func TestKeylogHandler_Close(t *testing.T) {
 	handler := NewKeylogHandler(writer)
 
 	// Add a key to seenKeys
-	handler.seenKeys["test"] = true
+	handler.seenKeys.add(newKeylogDedupKey("test", []byte("client-random")))
 
 	err := handler.Close()
 	if err != nil {
@@ -446,7 +446,7 @@ func TestKeylogHandler_Close(t *testing.T) {
 	}
 
 	// Check that seenKeys was cleared
-	if len(handler.seenKeys) != 0 {
+	if handler.seenKeys.size() != 0 {
 		t.Error("seenKeys should be cleared after Close")
 	}
 }

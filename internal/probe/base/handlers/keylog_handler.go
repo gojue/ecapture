@@ -91,7 +91,7 @@ type DirectTrafficSecretEvent interface {
 type KeylogHandler struct {
 	writer   writers.OutputWriter
 	mu       sync.Mutex
-	seenKeys map[string]bool // Deduplicate keys
+	seenKeys *keylogSeenSet // Deduplicate keys (bounded)
 	closed   bool
 	closeErr error
 }
@@ -125,7 +125,7 @@ func NewKeylogHandler(writer writers.OutputWriter) *KeylogHandler {
 	}
 	return &KeylogHandler{
 		writer:   writer,
-		seenKeys: make(map[string]bool),
+		seenKeys: newKeylogSeenSet(maxSeenKeys),
 	}
 }
 
@@ -190,8 +190,8 @@ func (h *KeylogHandler) handleDirectTrafficSecrets(event DirectTrafficSecretEven
 			return nil
 		}
 
-		dedupKey := fmt.Sprintf("%s_%x", hkdf.KeyLogLabelTLS12, clientRandom)
-		if h.seenKeys[dedupKey] {
+		dedupKey := newKeylogDedupKey(hkdf.KeyLogLabelTLS12, clientRandom)
+		if h.seenKeys.has(dedupKey) {
 			return nil
 		}
 		line := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelTLS12, clientRandom, masterKey)
@@ -201,7 +201,7 @@ func (h *KeylogHandler) handleDirectTrafficSecrets(event DirectTrafficSecretEven
 		if err := h.writer.Flush(); err != nil {
 			return errors.Wrap(errors.ErrCodeEventDispatch, "failed to flush keylog entry", err)
 		}
-		h.seenKeys[dedupKey] = true
+		h.seenKeys.add(dedupKey)
 		return nil
 	}
 
@@ -232,8 +232,8 @@ func (h *KeylogHandler) handleDirectTrafficSecrets(event DirectTrafficSecretEven
 			continue
 		}
 
-		dedupKey := fmt.Sprintf("%s_%x", secret.label, clientRandom)
-		if h.seenKeys[dedupKey] {
+		dedupKey := newKeylogDedupKey(secret.label, clientRandom)
+		if h.seenKeys.has(dedupKey) {
 			continue
 		}
 		line := fmt.Sprintf("%s %x %x", secret.label, clientRandom, data)
@@ -241,7 +241,7 @@ func (h *KeylogHandler) handleDirectTrafficSecrets(event DirectTrafficSecretEven
 			return errors.Wrap(errors.ErrCodeEventDispatch,
 				fmt.Sprintf("failed to write %s", secret.label), err)
 		}
-		h.seenKeys[dedupKey] = true
+		h.seenKeys.add(dedupKey)
 	}
 	return nil
 }
@@ -273,8 +273,8 @@ func (h *KeylogHandler) handleTLS12(event MasterSecretEvent) error {
 
 	// Use client_random as dedup key to avoid multiple captures of same connection
 	// This ensures we only write the first valid (non-zero) master secret
-	dedupKey := fmt.Sprintf("%s_%x", hkdf.KeyLogLabelTLS12, clientRandom[:Ssl3RandomSize])
-	if h.seenKeys[dedupKey] {
+	dedupKey := newKeylogDedupKey(hkdf.KeyLogLabelTLS12, clientRandom[:Ssl3RandomSize])
+	if h.seenKeys.has(dedupKey) {
 		return nil // Skip duplicate - already captured this connection
 	}
 
@@ -287,7 +287,7 @@ func (h *KeylogHandler) handleTLS12(event MasterSecretEvent) error {
 		return errors.Wrap(errors.ErrCodeEventDispatch, "failed to flush keylog entry", err)
 	}
 	// Mark this client_random as seen
-	h.seenKeys[dedupKey] = true
+	h.seenKeys.add(dedupKey)
 	return nil
 }
 
@@ -318,8 +318,8 @@ func (h *KeylogHandler) handleGoTLS(event GoTLSMasterSecretEvent) error {
 	line := fmt.Sprintf("%s %x %x", label, clientRandom, secret)
 
 	// Use label+client_random as dedup key to avoid multiple captures
-	dedupKey := fmt.Sprintf("%s_%x", label, clientRandom)
-	if h.seenKeys[dedupKey] {
+	dedupKey := newKeylogDedupKey(label, clientRandom)
+	if h.seenKeys.has(dedupKey) {
 		return nil // Skip duplicate - already captured
 	}
 
@@ -329,7 +329,7 @@ func (h *KeylogHandler) handleGoTLS(event GoTLSMasterSecretEvent) error {
 	}
 
 	// Mark as seen
-	h.seenKeys[dedupKey] = true
+	h.seenKeys.add(dedupKey)
 	return nil
 }
 
@@ -341,7 +341,7 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 			fmt.Sprintf("client random too short: %d bytes", len(clientRandom)))
 	}
 
-	clientRandomHex := fmt.Sprintf("%x", clientRandom[:Ssl3RandomSize])
+	clientRandom = clientRandom[:Ssl3RandomSize]
 
 	var length int
 	var transcript crypto.Hash
@@ -409,12 +409,12 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 		data = data[:length]
 
 		// Use label+client_random as dedup key
-		dedupKey := fmt.Sprintf("%s_%s", label, clientRandomHex)
-		if h.seenKeys[dedupKey] {
+		dedupKey := newKeylogDedupKey(label, clientRandom)
+		if h.seenKeys.has(dedupKey) {
 			continue // Already written this secret type for this connection
 		}
 
-		line := fmt.Sprintf("%s %s %x", label, clientRandomHex, data)
+		line := fmt.Sprintf("%s %x %x", label, clientRandom, data)
 
 		// Write to output
 		if _, err := h.writer.Write([]byte(line)); err != nil {
@@ -422,7 +422,7 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 				fmt.Sprintf("failed to write %s", label), err)
 		}
 
-		h.seenKeys[dedupKey] = true
+		h.seenKeys.add(dedupKey)
 	}
 
 	return nil
@@ -438,7 +438,7 @@ func (h *KeylogHandler) Close() error {
 	h.closed = true
 
 	// Clear the seen keys map
-	h.seenKeys = make(map[string]bool)
+	h.seenKeys.reset()
 
 	if h.writer == nil {
 		return nil
