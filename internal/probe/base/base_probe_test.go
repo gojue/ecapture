@@ -214,3 +214,14 @@ func (m *mockCloser) Close() error {
 	m.closed = true
 	return nil
 }
+
+func TestLoggerBeforeInitialize(t *testing.T) {
+	probe := NewBaseProbe("test-probe")
+	if probe.Logger() == nil {
+		t.Fatal("Logger() returned nil before Initialize")
+	}
+	probe.Logger().Warn().Msg("cleanup before Initialize must be able to log")
+	if err := probe.Close(); err != nil {
+		t.Fatalf("Close before Initialize: %v", err)
+	}
+}

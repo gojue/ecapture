@@ -239,7 +239,10 @@ exact go-bindata key before a probe attempts to load it.
 - Runtime reload uses a fresh probe context and reattaches borrowed runtime
   output dependencies, but keeps the originally selected factory probe type.
   HTTP success is sent only after the candidate generation starts; a failed
-  start restores the previous same-probe configuration when possible.
+  start restores the previous same-probe configuration when possible. A
+  cleanup-only error while closing the previous generation is logged and the
+  reload continues; a terminal generation failure or a process-lifetime output
+  failure still ends the run.
 - Shared serializable probe fields use `internal/config.CommonConfig` across
   Cobra commands and HTTP config factories. Core HTTP factories reject removed
   destination/rotation fields, including explicit empty/zero values. Startup
