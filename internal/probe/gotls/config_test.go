@@ -17,6 +17,7 @@ package gotls
 import (
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -346,5 +347,82 @@ func TestCaptureModeRequiresSeparateNativeFiles(t *testing.T) {
 				t.Fatal("native output did not use its explicit file")
 			}
 		}
+	}
+}
+
+type fakeGoVer struct{ major, minor int }
+
+func (v fakeGoVer) After(major, minor int) bool {
+	return v.major > major || (v.major == major && v.minor > minor)
+}
+
+func TestRegisterABIByArchAndVersion(t *testing.T) {
+	tests := []struct {
+		arch string
+		ver  fakeGoVer
+		want bool
+	}{
+		{"amd64", fakeGoVer{1, 16}, false},
+		{"amd64", fakeGoVer{1, 17}, true},
+		{"amd64", fakeGoVer{1, 22}, true},
+		{"arm64", fakeGoVer{1, 17}, false},
+		{"arm64", fakeGoVer{1, 18}, true},
+		{"loong64", fakeGoVer{1, 19}, true},
+		{"loong64", fakeGoVer{1, 0}, true},
+		{"unsupported_arch", fakeGoVer{1, 22}, false},
+	}
+	for _, tt := range tests {
+		if got := registerABIFor(tt.arch, tt.ver); got != tt.want {
+			t.Errorf("registerABIFor(%s, %d.%d) = %v, want %v", tt.arch, tt.ver.major, tt.ver.minor, got, tt.want)
+		}
+	}
+}
+
+func countFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("cannot read /proc/self/fd: %v", err)
+	}
+	return len(ents)
+}
+
+func TestValidateClosesELF(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux only")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte("package main\n\nimport \"crypto/tls\"\n\nfunc main() { c, _ := tls.Dial(\"tcp\", \"localhost:1\", nil); if c != nil { _, _ = c.Write(nil); _, _ = c.Read(nil) } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "app")
+	cmd := exec.Command("go", "build", "-o", bin, src)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GO111MODULE=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("cannot build fixture: %v: %s", err, out)
+	}
+
+	cfg := NewConfig()
+	cfg.ElfPath = bin
+	cfg.CaptureMode = handlers.ModeKeylog
+	cfg.KeylogFile = filepath.Join(dir, "keylog.log")
+
+	before := countFDs(t)
+	if err := cfg.Validate(); err != nil {
+		t.Skipf("fixture not usable for GoTLS (%v)", err)
+	}
+	if !cfg.IsRegisterABI && runtime.GOARCH == "amd64" {
+		t.Errorf("IsRegisterABI = false for a %s amd64 binary", runtime.Version())
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("second Validate: %v", err)
+	}
+	if after := countFDs(t); after != before {
+		t.Errorf("fd leak: before=%d after=%d", before, after)
+	}
+	if cfg.goElf != nil || !cfg.parsed {
+		t.Errorf("expected goElf=nil and parsed=true, got goElf=%v parsed=%v", cfg.goElf, cfg.parsed)
 	}
 }

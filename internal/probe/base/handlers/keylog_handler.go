@@ -346,6 +346,8 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 
 	var length int
 	var transcript crypto.Hash
+	// hashLenEvent marks BoringSSL master-secret events (hash_len in the CipherId slot).
+	hashLenEvent := false
 	switch uint16(event.GetCipherId() & 0x0000FFFF) {
 	case hkdf.TlsAes128GcmSha256, hkdf.TlsChacha20Poly1305Sha256:
 		length = 32
@@ -360,16 +362,25 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 		// here; otherwise the secret's fixed-buffer zero padding is trimmed below.
 		if n := int(event.GetCipherId()); n == 32 || n == 48 {
 			length = n
+			hashLenEvent = true
 		}
 		// transcript stays 0: the handshake-secret HKDF branch above stays skipped.
 	}
 
 	// Write each TLS 1.3 secret type if available
 	secrets := map[string][]byte{
-		hkdf.KeyLogLabelClientTraffic:           event.GetClientAppTrafficSecret(),
-		hkdf.KeyLogLabelServerTraffic:           event.GetServerAppTrafficSecret(),
-		hkdf.KeyLogLabelExporterSecret:          event.GetExporterMasterSecret(),
-		hkdf.KeyLogLabelClientEarlyTafficSecret: event.GetEarlySecret(),
+		hkdf.KeyLogLabelClientTraffic:  event.GetClientAppTrafficSecret(),
+		hkdf.KeyLogLabelServerTraffic:  event.GetServerAppTrafficSecret(),
+		hkdf.KeyLogLabelExporterSecret: event.GetExporterMasterSecret(),
+	}
+	// CLIENT_EARLY_TRAFFIC_SECRET is only emitted for BoringSSL, whose slot carries
+	// SSL_HANDSHAKE::early_traffic_secret_, the real 0-RTT client traffic secret (zero,
+	// and therefore skipped, without early data). OpenSSL events (real cipher ids) carry
+	// ssl->early_secret there: the HKDF-Extract Early Secret, a per-hash constant without
+	// a PSK and never a traffic secret. Their eBPF probes send zero, and the slot is
+	// ignored here as well so stale or foreign producers cannot emit a bogus line.
+	if hashLenEvent {
+		secrets[hkdf.KeyLogLabelClientEarlyTafficSecret] = event.GetEarlySecret()
 	}
 	if len(event.GetHandshakeSecret()) != 0 && !isZeroBytes(event.GetHandshakeSecret()) &&
 		len(event.GetHandshakeTrafficHash()) != 0 && !isZeroBytes(event.GetHandshakeTrafficHash()) &&
