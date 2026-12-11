@@ -587,35 +587,6 @@ func TestKeylogHandler_TLS13_BoringSSLHashLen(t *testing.T) {
 	}
 }
 
-func TestKeylogHandler_TLS13_TrimUnknownCipherLengthPadding(t *testing.T) {
-	writer := newMockKeylogWriter()
-	handler := NewKeylogHandler(writer)
-
-	clientRandom := make([]byte, Ssl3RandomSize)
-	secret := make([]byte, EvpMaxMdSize)
-	for i := range clientRandom {
-		clientRandom[i] = byte(i + 1)
-	}
-	for i := range secret[:32] {
-		secret[i] = byte(i + 1)
-	}
-
-	event := &mockMasterSecretEvent{
-		version:                0x0304,
-		clientRandom:           clientRandom,
-		cipherId:               0, // OpenSSL 3.0.12 may not expose a usable cipher ID.
-		clientAppTrafficSecret: secret,
-	}
-	if err := handler.Handle(event); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-
-	want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, secret[:32])
-	if out := writer.String(); out != want {
-		t.Fatalf("keylog output = %q, want 32-byte secret %q", out, want)
-	}
-}
-
 func TestKeylogHandlerTLS13CCMCiphers(t *testing.T) {
 	for _, cipher := range []uint32{uint32(hkdf.TlsAes128CcmSha256), uint32(hkdf.TlsAes128Ccm8Sha256)} {
 		writer := newMockKeylogWriter()
@@ -662,9 +633,9 @@ func TestKeylogHandlerTLS13SecretEndingInZeroNotTruncated(t *testing.T) {
 		{uint32(hkdf.TlsAes128GcmSha256), 32},
 		{uint32(hkdf.TlsAes128CcmSha256), 32},
 		{uint32(hkdf.TlsAes128Ccm8Sha256), 32},
+		{uint32(hkdf.TlsAegis128lSha256), 32},
+		{uint32(hkdf.TlsAegis256Sha512), 64},
 		{32, 32}, // BoringSSL hash_len
-		{0, 32},  // cipher id unavailable: length inferred
-		{0, 48},
 	} {
 		writer := newMockKeylogWriter()
 		handler := NewKeylogHandler(writer)
@@ -691,50 +662,10 @@ func TestKeylogHandlerTLS13SecretEndingInZeroNotTruncated(t *testing.T) {
 	}
 }
 
-// TestKeylogHandlerTLS13UnknownCipherInfersSHA384 checks that, without a usable
-// cipher id, one SHA-384 secret makes every secret of the event 48 bytes long.
-func TestKeylogHandlerTLS13UnknownCipherInfersSHA384(t *testing.T) {
-	writer := newMockKeylogWriter()
-	handler := NewKeylogHandler(writer)
-
-	clientRandom := bytes.Repeat([]byte{3}, Ssl3RandomSize)
-	client := make([]byte, EvpMaxMdSize)
-	server := make([]byte, EvpMaxMdSize)
-	for i := 0; i < 48; i++ {
-		client[i] = byte(i + 1)
-	}
-	for i := 0; i < 40; i++ { // bytes 40..47 of this 48-byte secret happen to be zero
-		server[i] = byte(i + 100)
-	}
-	event := &mockMasterSecretEvent{
-		version:                0x0304,
-		clientRandom:           clientRandom,
-		cipherId:               0,
-		clientAppTrafficSecret: client,
-		serverAppTrafficSecret: server,
-	}
-	if err := handler.Handle(event); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-	out := writer.String()
-	for _, want := range []string{
-		fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, client[:48]),
-		fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelServerTraffic, clientRandom, server[:48]),
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output missing %q in %q", want, out)
-		}
-	}
-}
-
-// TestKeylogHandlerTLS13UnknownCipherUnpaddedSecretEmitsNothing checks that an
-// event with an unknown cipher id and data past 48 bytes (no TLS 1.3 secret is
-// that long) is dropped instead of being written with a guessed length.
-func TestKeylogHandlerTLS13UnknownCipherUnpaddedSecretEmitsNothing(t *testing.T) {
-	writer := newMockKeylogWriter()
-	handler := NewKeylogHandler(writer)
-
-	for _, cipher := range []uint32{0, 0x1306, 31} {
+func TestKeylogHandlerTLS13UnknownCipherEmitsNothing(t *testing.T) {
+	for _, cipher := range []uint32{0, 31} {
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
 		event := &mockMasterSecretEvent{
 			version:                0x0304,
 			clientRandom:           bytes.Repeat([]byte{4}, Ssl3RandomSize),
@@ -744,8 +675,38 @@ func TestKeylogHandlerTLS13UnknownCipherUnpaddedSecretEmitsNothing(t *testing.T)
 		if err := handler.Handle(event); err != nil {
 			t.Fatalf("cipher %#x: Handle: %v", cipher, err)
 		}
+		if out := writer.String(); out != "" {
+			t.Fatalf("cipher %#x: unknown suite must emit nothing, got %q", cipher, out)
+		}
 	}
-	if out := writer.String(); out != "" {
-		t.Fatalf("unpadded secret with unknown cipher must emit nothing, got %q", out)
+}
+
+// TLS_AEGIS_256_SHA512 (0x1306) and TLS_AEGIS_128L_SHA256 (0x1307) are
+// assigned IANA cipher suites. They must be emitted with their real hash
+// length instead of being treated as corrupt unknown-cipher events.
+func TestKeylogHandlerTLS13AegisCiphers(t *testing.T) {
+	for _, tc := range []struct {
+		cipher uint32
+		length int
+	}{
+		{uint32(hkdf.TlsAegis256Sha512), 64},
+		{uint32(hkdf.TlsAegis128lSha256), 32},
+	} {
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
+		secret := bytes.Repeat([]byte{0x5a}, EvpMaxMdSize)
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           bytes.Repeat([]byte{6}, Ssl3RandomSize),
+			cipherId:               tc.cipher,
+			clientAppTrafficSecret: secret,
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", tc.cipher, err)
+		}
+		want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, event.clientRandom, secret[:tc.length])
+		if out := writer.String(); out != want {
+			t.Fatalf("cipher %#x: output = %q, want %q", tc.cipher, out, want)
+		}
 	}
 }

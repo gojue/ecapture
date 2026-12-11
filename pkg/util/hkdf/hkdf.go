@@ -64,6 +64,8 @@ const (
 	TlsChacha20Poly1305Sha256 uint16 = 0x1303
 	TlsAes128CcmSha256        uint16 = 0x1304
 	TlsAes128Ccm8Sha256       uint16 = 0x1305
+	TlsAegis256Sha512         uint16 = 0x1306
+	TlsAegis128lSha256        uint16 = 0x1307
 )
 
 // ExpandLabel implements HKDF-Expand-Label from RFC 8446, Section 7.1.
