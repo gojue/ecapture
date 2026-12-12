@@ -346,3 +346,46 @@ func TestPcapngObserversReceiveNormalizedInputsDespiteAnotherFailure(t *testing.
 		t.Fatal("observer failure skipped the native DSB")
 	}
 }
+
+type flushFailingPcapngSink struct {
+	*mockPcapngSink
+	err error
+}
+
+func (s *flushFailingPcapngSink) Flush() error { return s.err }
+
+// A capture that saw no packet (an idle interface, or a reload before any
+// traffic) must not fail Close: that error ended the process on reload.
+func TestPcapngHandlerCloseWithoutPacketsSucceeds(t *testing.T) {
+	for _, lowLatency := range []bool{false, true} {
+		var logs bytes.Buffer
+		handler, err := newPcapngHandler(newMockPcapngSink(), "lo", "", logger.New(&logs, false), lowLatency)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := handler.Close(); err != nil {
+			t.Fatalf("lowLatency=%v: Close of an empty capture = %v, want nil", lowLatency, err)
+		}
+		if !bytes.Contains(logs.Bytes(), []byte("nothing captured")) {
+			t.Fatalf("lowLatency=%v: empty capture was not reported in the log: %q", lowLatency, logs.String())
+		}
+		if err := handler.Close(); err != nil {
+			t.Fatalf("lowLatency=%v: repeated Close = %v", lowLatency, err)
+		}
+	}
+}
+
+// Only the empty-capture notice is downgraded; a real output failure still
+// fails Close.
+func TestPcapngHandlerCloseKeepsOutputFailures(t *testing.T) {
+	sink := &flushFailingPcapngSink{mockPcapngSink: newMockPcapngSink()}
+	handler, err := NewPcapngHandler(sink, "lo", "", logger.New(&bytes.Buffer{}, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantErr := stderrors.New("flush failed")
+	sink.err = wantErr
+	if err := handler.Close(); !stderrors.Is(err, wantErr) {
+		t.Fatalf("Close error = %v, want %v", err, wantErr)
+	}
+}

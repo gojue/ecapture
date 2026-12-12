@@ -87,7 +87,7 @@ func TestProbe_PcapngTextDefaultStdout(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := probe.BaseProbe.Close(); err != nil && !strings.Contains(err.Error(), "nothing captured") {
+		if err := probe.BaseProbe.Close(); err != nil {
 			t.Errorf("close output infrastructure: %v", err)
 		}
 	})

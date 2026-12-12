@@ -66,7 +66,12 @@ the `pcapng.Session` or sink. The session copies packet and keylog bytes before
 queueing them; its serving goroutine serializes encoder writes.
 `PcapngHandler` stops producers, drains DSBs and packets, flushes the pcapng
 encoder and sink, then closes the sink. Close is
-idempotent and failures from every layer are joined and returned.
+idempotent and failures from every layer are joined and returned. A session
+that encoded no packet returns a "nothing captured" notice
+(`pcapng.IsEmptyCapture`); `PcapngHandler` logs it as a warning instead of
+returning it, so an idle capture or a reload before any traffic does not end
+the process. A network subscriber's session keeps it so that receiver's file is
+not reported as complete.
 
 Typed destinations implement `OperationalLogSink` or `CapturedEventSink`.
 The internal `stream.Server` implements both contracts and is deliberately

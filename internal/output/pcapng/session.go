@@ -690,3 +690,19 @@ func nullTerminatedString(data []byte) string {
 	}
 	return string(data)
 }
+
+// IsEmptyCapture reports whether err is only the "nothing captured" notice
+// that Close returns for a session that encoded no packet. That notice is not
+// an output failure: a caller may log it and treat the capture as finished.
+func IsEmptyCapture(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			if !IsEmptyCapture(child) {
+				return false
+			}
+		}
+		return true
+	}
+	value, ok := err.(*errors.Error)
+	return ok && value.Code == errors.ErrCodeEventNotReady && value.Cause == nil
+}

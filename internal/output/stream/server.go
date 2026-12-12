@@ -30,7 +30,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
-	captureerrors "github.com/gojue/ecapture/v2/internal/errors"
 	"github.com/gojue/ecapture/v2/internal/logger"
 	"github.com/gojue/ecapture/v2/internal/output"
 	"github.com/gojue/ecapture/v2/internal/output/pcapng"
@@ -124,7 +123,10 @@ func (s *Server) EndCapture() error {
 			client.session = nil
 			if err != nil {
 				client.failed.Store(true)
-				if !emptyCaptureOnly(err) && !errors.Is(err, errClosedSubscriber) {
+				// An empty late subscription is not a capture failure, but its
+				// receiver must not be told that it received a successful
+				// capture file.
+				if !pcapng.IsEmptyCapture(err) && !errors.Is(err, errClosedSubscriber) {
 					closeErrors = append(closeErrors, err)
 				}
 			}
@@ -159,21 +161,6 @@ func (s *Server) AbortCapture() error {
 	}
 	s.nativeMu.Unlock()
 	return s.EndCapture()
-}
-
-// An empty late subscription is not a capture failure, but its receiver must
-// not be told that it received a successful capture file.
-func emptyCaptureOnly(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, child := range joined.Unwrap() {
-			if !emptyCaptureOnly(child) {
-				return false
-			}
-		}
-		return true
-	}
-	value, ok := err.(*captureerrors.Error)
-	return ok && value.Code == captureerrors.ErrCodeEventNotReady && value.Cause == nil
 }
 
 func (s *Server) Start() error {

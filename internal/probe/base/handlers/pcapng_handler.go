@@ -232,7 +232,16 @@ func (h *PcapngHandler) Close() error {
 
 	var closeErrors []error
 	if h.session != nil {
-		closeErrors = append(closeErrors, h.session.Close())
+		err := h.session.Close()
+		if pcapng.IsEmptyCapture(err) {
+			// An idle interface or a reload before any traffic is not an
+			// output failure; returning it would end the process.
+			if h.logger != nil {
+				h.logger.Warn().Err(err).Msg("pcapng capture finished without packets")
+			}
+			err = nil
+		}
+		closeErrors = append(closeErrors, err)
 	}
 	if h.sink != nil {
 		closeErrors = append(closeErrors, h.sink.Flush(), h.sink.Close())
