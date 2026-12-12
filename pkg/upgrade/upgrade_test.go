@@ -17,9 +17,13 @@ package upgrade
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,6 +31,45 @@ import (
 const urlReleases = "https://api.github.com/repos/gojue"
 const urlReleasesCN = "https://image.cnxct.com"
 const apiReleases string = "/ecapture/releases/latest"
+
+func TestGetLatestVersionClosesConnections(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			closed := make(chan struct{}, 1)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"tag_name":"v1.2.3"}`))
+			}))
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					closed <- struct{}{}
+				}
+			}
+			server.Start()
+			defer server.Close()
+
+			release, err := GetLatestVersion("test", server.URL, t.Context())
+			if status == http.StatusOK {
+				if err != nil || release.TagName != "v1.2.3" {
+					t.Fatalf("tag = %q, err = %v", release.TagName, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "503") {
+				t.Fatalf("expected HTTP 503 error, got %v", err)
+			}
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Fatal("version check left its HTTP connection open")
+			}
+		})
+	}
+}
+
+func TestGetLatestVersionInvalidURL(t *testing.T) {
+	if _, err := GetLatestVersion("test", "http://bad host/", t.Context()); err == nil {
+		t.Fatal("expected an invalid URL error")
+	}
+}
 
 func TestCheckLatest(t *testing.T) {
 	var uname unix.Utsname
