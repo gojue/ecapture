@@ -68,7 +68,7 @@ type Session struct {
 	queueMu          sync.Mutex
 	pendingPackets   []*TcPacket
 	pendingKeylogs   [][]byte
-	maxBufferedBytes int
+	maxBufferedBytes int // Nonzero only for per-subscriber sessions.
 	bufferedBytes    int
 	queueReady       chan struct{}
 	keylogFlush      chan chan error
@@ -103,7 +103,8 @@ func NewSubscriptionSession(sink writers.ByteSink, snaplen uint32, ifName, filte
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("subscription queue limit must be positive")
 	}
-	return newSession(sink, snaplen, ifName, filter, logger, 50*time.Millisecond, 0, maxBytes)
+	// Keep one tick of lookahead within the usual 50 ms flush interval.
+	return newSession(sink, snaplen, ifName, filter, logger, 25*time.Millisecond, 0, maxBytes)
 }
 
 func newSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, logger *lger.Logger, flushInterval, gracePeriod time.Duration, maxBytes int) (*Session, error) {
@@ -257,6 +258,11 @@ func (pw *Session) queuePacket(data []byte, timestamp time.Time, args []byte, tr
 	pw.pendingPackets = append(pw.pendingPackets, &TcPacket{ci: captureInfo, data: append([]byte(nil), data...), args: append([]byte(nil), args...), argsTruncated: truncated})
 	pw.queueMu.Unlock()
 
+	// Subscriptions take packets on the timer. Only secrets need to wake them.
+	if pw.maxBufferedBytes > 0 {
+		return nil
+	}
+
 	// One notification is sufficient: the run loop drains the complete pending queue.
 	select {
 	case pw.queueReady <- struct{}{}:
@@ -335,6 +341,40 @@ func (pw *Session) savePacketBatch() (int, error) {
 	return pw.savePcapng()
 }
 
+// Keep the newest subscription packets for one more tick. A late packet
+// from another CPU can then precede a FIN already in the previous batch.
+func (pw *Session) flushSubscriptionBatch() (int, error) {
+	packets, keylogs := pw.takePendingData()
+	if err := pw.writeQueuedKeylogs(keylogs); err != nil {
+		return 0, err
+	}
+	if len(pw.tcPackets) == 0 {
+		pw.tcPackets = packets
+		return 0, nil
+	}
+
+	// Merge late arrivals into the held batch before its single stable sort.
+	// An idle tick releases the entire batch.
+	cutoff := pw.tcPackets[0].ci.Timestamp
+	for _, packet := range pw.tcPackets[1:] {
+		if packet.ci.Timestamp.After(cutoff) {
+			cutoff = packet.ci.Timestamp
+		}
+	}
+	tail := packets[:0]
+	for _, packet := range packets {
+		if packet.ci.Timestamp.After(cutoff) {
+			tail = append(tail, packet)
+		} else {
+			pw.tcPackets = append(pw.tcPackets, packet)
+		}
+	}
+	clear(packets[len(tail):])
+	n, err := pw.savePcapng()
+	pw.tcPackets = tail
+	return n, err
+}
+
 // run processes queued packets and keylogs and writes them to the pcapng encoder.
 // All NgWriter operations are serialized in this single goroutine to avoid concurrent access.
 func (pw *Session) run() {
@@ -356,6 +396,15 @@ func (pw *Session) serve(flushInterval, gracePeriod time.Duration) {
 	for {
 		select {
 		case <-ti.C:
+			if pw.maxBufferedBytes > 0 {
+				n, err := pw.flushSubscriptionBatch()
+				if err != nil {
+					pw.recordServeError(err)
+					return
+				}
+				pw.packetCount += n
+				continue
+			}
 			if i == 0 || len(pw.tcPackets) == 0 {
 				continue
 			}
@@ -378,6 +427,13 @@ func (pw *Session) serve(flushInterval, gracePeriod time.Duration) {
 			pw.tcPackets = pw.tcPackets[:0]
 			dsbGraceDeadline = time.Time{}
 		case <-pw.queueReady:
+			if pw.maxBufferedBytes > 0 {
+				if err := pw.flushQueuedKeylogs(); err != nil {
+					pw.recordServeError(err)
+					return
+				}
+				continue
+			}
 			packets, keylogs := pw.takePendingData()
 			if err := pw.writeQueuedKeylogs(keylogs); err != nil {
 				pw.recordServeError(err)
