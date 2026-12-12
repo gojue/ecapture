@@ -178,8 +178,8 @@ func (e *TLSDataEvent) String() string {
 		direction = "write"
 	}
 
-	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d}",
-		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen)
+	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d}\n%s",
+		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen, e.GetData())
 }
 
 // StringHex implements domain.Event interface - returns a hexadecimal representation
