@@ -457,7 +457,7 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
-		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
+		p.logDecodedEvent(event)
 
 		if mn, ok := domain.AsMonoNsEvent(event); ok {
 			p.logPerfDispatchDebug("no reorder", mn)
@@ -468,9 +468,18 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 	}
 }
 
+// Event strings and UUIDs can contain captured data or connection identifiers.
+func (p *BaseProbe) logDecodedEvent(event domain.Event) {
+	if log := p.logger.Debug(); log.Enabled() {
+		log.Str("event_go_type", fmt.Sprintf("%T", event)).Msg("Perf event decoded")
+	}
+}
+
 func (p *BaseProbe) logPerfDispatchDebug(phase string, mn domain.MonoNsEvent) {
 	// Substrings "no reorder" / "after reorder" are relied on by external log verification tools.
-	p.logger.Debug().Msgf("%s perf dispatch (%s) mono_ns=%d", p.name, phase, mn.PerfMonoNs())
+	if log := p.logger.Debug(); log.Enabled() {
+		log.Msgf("%s perf dispatch (%s) mono_ns=%d", p.name, phase, mn.PerfMonoNs())
+	}
 }
 
 // preprocessEvent reports whether the event should enter output dispatch.
@@ -539,7 +548,7 @@ func (p *BaseProbe) perfEventLoopOrdered(rd perfRecordReader, em *ebpf.Map, deco
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
-		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
+		p.logDecodedEvent(event)
 
 		mn, ok := domain.AsMonoNsEvent(event)
 		if !ok {
