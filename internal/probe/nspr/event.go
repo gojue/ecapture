@@ -77,9 +77,8 @@ type TLSDataEvent struct {
 	Comm [TaskCommLen]byte `json:"comm"`
 }
 
-// WallTime implements domain.WallClockEvent: the monotonic bpf timestamp
-// converted to wall-clock time.
-func (e *TLSDataEvent) WallTime() time.Time {
+// GetTimestamp returns the capture time as wall-clock time.
+func (e *TLSDataEvent) GetTimestamp() time.Time {
 	return clock.MonoToWall(e.Timestamp)
 }
 
@@ -181,7 +180,7 @@ func (e *TLSDataEvent) String() string {
 	}
 
 	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d}",
-		e.WallTime(), e.PID, e.TID, e.GetComm(), direction, e.DataLen)
+		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen)
 }
 
 // StringHex implements domain.Event interface - returns a hexadecimal representation
@@ -192,7 +191,7 @@ func (e *TLSDataEvent) StringHex() string {
 	}
 
 	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d, Data(hex): %x}",
-		e.WallTime(), e.PID, e.TID, e.GetComm(), direction, e.DataLen, e.GetData())
+		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen, e.GetData())
 }
 
 // Clone implements domain.Event interface

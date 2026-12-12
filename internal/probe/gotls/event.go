@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"time"
 
@@ -359,7 +360,7 @@ func (e *GoTLSDataEvent) Validate() error {
 // converted to wall-clock time. When the wire timestamp was zero, Decode
 // already stored wall-clock time in Timestamp, so it is not converted again.
 func (e *GoTLSDataEvent) WallTime() time.Time {
-	if e.BpfMonoNs == 0 {
+	if e.BpfMonoNs == 0 && e.Timestamp != 0 && e.Timestamp <= math.MaxInt64 {
 		return time.Unix(0, int64(e.Timestamp))
 	}
 	return clock.MonoToWall(e.BpfMonoNs)

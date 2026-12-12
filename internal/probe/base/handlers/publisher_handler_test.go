@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 type recordingEventPublisher struct {
@@ -176,30 +177,40 @@ func TestTextPublisherUsesFormattedPayloadEvenWhenRawBytesExist(t *testing.T) {
 	}
 }
 
-func monoNowNs(t *testing.T) uint64 {
-	t.Helper()
-	var ts unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
-		t.Skipf("clock_gettime unavailable: %v", err)
-	}
-	return uint64(ts.Sec*1e9 + ts.Nsec)
+type monotonicTextEvent struct{ *mockTLSDataEvent }
+
+func (e *monotonicTextEvent) WallTime() time.Time {
+	return clock.MonoToWall(e.timestamp)
 }
 
-func TestPublisherHandlerUsesWallClockForMonoTimestamps(t *testing.T) {
+func TestPublisherHandlerPreservesCaptureTime(t *testing.T) {
 	publisher := &recordingEventPublisher{}
 	handler, err := NewPublisherHandler(publisher, domain.CaptureFormatText, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	event := &mockTLSDataEvent{pid: 1, comm: "curl", data: []byte("x"), dataLen: 1, timestamp: monoNowNs(t)}
-	if err = handler.Handle(event); err != nil {
+	const delay = 5 * time.Second
+	var mono unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
 		t.Fatal(err)
 	}
-	got := publisher.last(t).Timestamp
-	if got.Year() < 2020 {
-		t.Fatalf("envelope timestamp %v was interpreted as epoch", got)
+	if mono.Nano() <= int64(delay) {
+		t.Skip("shorter uptime than the simulated dispatch delay")
 	}
-	if d := time.Since(got); d < -time.Second || d > time.Second {
-		t.Fatalf("envelope timestamp %v is %v away from now", got, d)
+	want := time.Now().Add(-delay)
+	event := &monotonicTextEvent{&mockTLSDataEvent{timestamp: uint64(mono.Nano() - int64(delay))}}
+	if err := handler.Handle(event); err != nil {
+		t.Fatal(err)
+	}
+	if got := publisher.last(t).Timestamp; got.Sub(want).Abs() > time.Second {
+		t.Fatalf("converted capture time = %v, want near %v", got, want)
+	}
+
+	// A plain GetTimestamp() uint64 already carries Unix nanoseconds.
+	if err := handler.Handle(&mockTLSDataEvent{timestamp: uint64(want.UnixNano())}); err != nil {
+		t.Fatal(err)
+	}
+	if got := publisher.last(t).Timestamp; !got.Equal(want) {
+		t.Fatalf("Unix capture time = %v, want %v", got, want)
 	}
 }

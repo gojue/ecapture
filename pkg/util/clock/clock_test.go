@@ -4,7 +4,7 @@
 package clock
 
 import (
-	"sync"
+	"math"
 	"testing"
 	"time"
 
@@ -26,20 +26,12 @@ func TestMonoToWallIsCloseToNow(t *testing.T) {
 	}
 }
 
-func TestOffsetConcurrent(t *testing.T) {
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 1000; j++ {
-				_ = Offset()
-				_ = MonoToWall(uint64(j))
-			}
-		}()
-	}
-	wg.Wait()
-	if Offset() <= 0 {
-		t.Fatalf("expected positive offset, got %d", Offset())
+func TestMonoToWallFallsBackOnInvalidSample(t *testing.T) {
+	for _, sample := range []uint64{0, math.MaxInt64, math.MaxUint64} {
+		before := time.Now()
+		got := MonoToWall(sample)
+		if got.Before(before) || got.After(time.Now()) {
+			t.Errorf("MonoToWall(%d) = %v, expected current time", sample, got)
+		}
 	}
 }

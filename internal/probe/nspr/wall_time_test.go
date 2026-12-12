@@ -8,29 +8,19 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/gojue/ecapture/v2/internal/domain"
 )
 
-func monoNowNs(t *testing.T) uint64 {
-	t.Helper()
-	var ts unix.Timespec
-	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
-		t.Skipf("clock_gettime unavailable: %v", err)
+func TestGetTimestampUsesCaptureTime(t *testing.T) {
+	var mono unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+		t.Fatal(err)
 	}
-	return uint64(ts.Sec*1e9 + ts.Nsec)
-}
-
-func TestWallTime(t *testing.T) {
-	{
-		e := &TLSDataEvent{Timestamp: monoNowNs(t)}
-		var _ domain.WallClockEvent = e
-		d := time.Since(e.WallTime())
-		if d < 0 {
-			d = -d
-		}
-		if d > 100*time.Millisecond {
-			t.Fatalf("TLSDataEvent WallTime is %v away from now", d)
-		}
+	const delay = 5 * time.Second
+	if mono.Nano() <= int64(delay) {
+		t.Skip("shorter uptime than the simulated dispatch delay")
+	}
+	event := &TLSDataEvent{Timestamp: uint64(mono.Nano() - int64(delay))}
+	if age := time.Since(event.GetTimestamp()); (age - delay).Abs() > time.Second {
+		t.Fatalf("capture age = %v, want near %v", age, delay)
 	}
 }

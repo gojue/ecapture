@@ -17,13 +17,13 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
 	"github.com/gojue/ecapture/v2/internal/errors"
 	"github.com/gojue/ecapture/v2/internal/output/writers"
-	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 // PublisherHandler forwards typed domain events in parallel with raw artifact
@@ -102,8 +102,9 @@ func (h *PublisherHandler) envelope(event domain.Event, sequence uint64) domain.
 			envelope.Timestamp = timestamp
 		}
 	} else if value, ok := event.(interface{ GetTimestamp() uint64 }); ok {
-		if timestamp := value.GetTimestamp(); timestamp != 0 {
-			envelope.Timestamp = clock.MonoToWall(timestamp)
+		// Only explicitly marked events need monotonic conversion above.
+		if timestamp := value.GetTimestamp(); timestamp != 0 && timestamp <= math.MaxInt64 {
+			envelope.Timestamp = time.Unix(0, int64(timestamp))
 		}
 	}
 	if value, ok := event.(interface{ GetPid() uint32 }); ok {
