@@ -55,6 +55,28 @@ func TestConsoleLabelsLogAndKeylogLinesWithoutTerminalControls(t *testing.T) {
 	}
 }
 
+func TestConsoleLogFields(t *testing.T) {
+	for _, tt := range []struct{ name, input, want string }{
+		{"fields only", `{"level":"info","Version":"v2.12.1"}`, `{"level":"info","Version":"v2.12.1"}`},
+		{"message only", `{"message":"ready"}`, "ready"},
+		{"large integer", `{"count":9007199254740993,"message":"done"}`, `{"count":9007199254740993} done`},
+		{"null message", `{"level":"info","message":null}`, `{"level":"info","message":null}`},
+		{"numeric message", `{"level":"info","message":42}`, `{"level":"info","message":42}`},
+		{"plain text", "starting", "starting"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			p := NewConsolePublisher("stdout", &buf)
+			if err := p.PublishLog(context.Background(), domain.OperationalLogRecord{Module: "tls", Message: tt.input}); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := buf.String(), "[log_type=log module=tls] "+tt.want+"\n"; got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestConsoleTextPreservesPayload(t *testing.T) {
 	for _, payload := range []string{
 		"[timestamp] http/1.1 request\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n\n",
