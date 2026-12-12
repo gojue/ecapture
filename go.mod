@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/cilium/ebpf v0.22.0
 	github.com/gojue/ebpfmanager v0.7.0
-	github.com/gojue/ecapture_decryptor v1.4.5
+	github.com/gojue/ecapture_decryptor v1.4.6-0.20261212164635-3cdd44d9c24b
 	github.com/google/gopacket v1.1.19
 	github.com/gorilla/websocket v1.5.3
 	github.com/jschwinger233/elibpcap v1.1.0
