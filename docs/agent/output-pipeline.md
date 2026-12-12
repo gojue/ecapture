@@ -286,6 +286,10 @@ See `protobuf/proto/v2/ecaptureq.proto` and `protobuf/v2` for schema/validation.
 
 A receiver concatenates native bytes in arrival order within one connection.
 Message boundaries need not coincide with pcapng block/packet boundaries.
+Every 25 ms, a native pcapng subscription sorts new packets with the previous
+batch and emits packets through that batch's latest timestamp. The remaining
+packets count toward the subscription limit until the next tick, flush or close.
+Later arrivals can still be out of order. Local files and the SDK batch separately.
 Each late pcapng subscriber gets an independent encoder starting with SHB/IDB,
 then future packets and secrets. Historical traffic/secrets are not replayed;
 old TLS sessions may not decrypt, and subscriber files differ from local files.
