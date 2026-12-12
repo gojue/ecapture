@@ -15,8 +15,9 @@
 package handlers
 
 import (
-	"bytes"
 	"crypto"
+	_ "crypto/sha256" // Register SHA-256 for HKDF.
+	_ "crypto/sha512" // Register SHA-384 and SHA-512 for HKDF.
 	stderrors "errors"
 	"fmt"
 	"sync"
@@ -349,22 +350,27 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 	// hashLenEvent marks BoringSSL master-secret events (hash_len in the CipherId slot).
 	hashLenEvent := false
 	switch uint16(event.GetCipherId() & 0x0000FFFF) {
-	case hkdf.TlsAes128GcmSha256, hkdf.TlsChacha20Poly1305Sha256:
+	case hkdf.TlsAes128GcmSha256, hkdf.TlsChacha20Poly1305Sha256,
+		hkdf.TlsAes128CcmSha256, hkdf.TlsAes128Ccm8Sha256,
+		hkdf.TlsAegis128lSha256:
 		length = 32
 		transcript = crypto.SHA256
 	case hkdf.TlsAes256GcmSha384:
 		length = 48
 		transcript = crypto.SHA384
+	case hkdf.TlsAegis256Sha512:
+		length = 64
+		transcript = crypto.SHA512
 	default:
 		// BoringSSL master-secret events carry the TLS 1.3 hash length in this slot
 		// (mastersecret_bssl_t.hash_len, decoded into CipherId), not a cipher id. Real
 		// TLS 1.3 cipher ids are >= 0x1301. Only the supported hash lengths are valid
-		// here; otherwise the secret's fixed-buffer zero padding is trimmed below.
+		// here; unknown suites are not guessed below.
 		if n := int(event.GetCipherId()); n == 32 || n == 48 {
 			length = n
 			hashLenEvent = true
 		}
-		// transcript stays 0: the handshake-secret HKDF branch above stays skipped.
+		// transcript stays 0: the handshake-secret HKDF branch below stays skipped.
 	}
 
 	// Write each TLS 1.3 secret type if available
@@ -389,22 +395,23 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 		secrets[hkdf.KeyLogLabelServerHandshake] = hkdf.ExpandLabel(event.GetHandshakeSecret()[:length], hkdf.ServerHandshakeTrafficLabel, event.GetHandshakeTrafficHash()[:length], length, transcript)
 	}
 
+	if length == 0 {
+		// The cipher id is unknown or unavailable (e.g. 0). Do not guess a
+		// length from the zero-padded buffers: a real secret may legitimately
+		// end in 0x00, and a 64-byte SHA-512 suite would be mistaken for
+		// corruption. Skip the event instead of emitting a truncated key.
+		return nil
+	}
+
 	for label, data := range secrets {
 		if len(data) == 0 || isZeroBytes(data) {
 			continue // Skip empty or zero secrets
 		}
 
-		if length == 0 {
-			data = bytes.TrimRight(data, "\x00")
-			if len(data) == 0 {
-				continue
-			}
-		} else {
-			if length > len(data) {
-				continue
-			}
-			data = data[:length]
+		if length > len(data) {
+			continue
 		}
+		data = data[:length]
 
 		// Use label+client_random as dedup key
 		dedupKey := newKeylogDedupKey(label, clientRandom)

@@ -16,6 +16,7 @@ package handlers
 
 import (
 	"bytes"
+	"crypto"
 	"fmt"
 	"regexp"
 	"strings"
@@ -586,31 +587,137 @@ func TestKeylogHandler_TLS13_BoringSSLHashLen(t *testing.T) {
 	}
 }
 
-func TestKeylogHandler_TLS13_TrimUnknownCipherLengthPadding(t *testing.T) {
-	writer := newMockKeylogWriter()
-	handler := NewKeylogHandler(writer)
+func TestKeylogHandlerTLS13HandshakeCiphers(t *testing.T) {
+	for _, tc := range []struct {
+		cipher uint16
+		hash   crypto.Hash
+	}{
+		{hkdf.TlsAes128CcmSha256, crypto.SHA256},
+		{hkdf.TlsAes128Ccm8Sha256, crypto.SHA256},
+		{hkdf.TlsAes256GcmSha384, crypto.SHA384},
+		{hkdf.TlsAegis256Sha512, crypto.SHA512},
+	} {
+		cipher := uint32(tc.cipher)
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
 
-	clientRandom := make([]byte, Ssl3RandomSize)
-	secret := make([]byte, EvpMaxMdSize)
-	for i := range clientRandom {
-		clientRandom[i] = byte(i + 1)
+		clientRandom := bytes.Repeat([]byte{0xaa}, Ssl3RandomSize)
+		hsSecret := bytes.Repeat([]byte{0x11}, EvpMaxMdSize)
+		hsHash := bytes.Repeat([]byte{0x22}, EvpMaxMdSize)
+		app := bytes.Repeat([]byte{0x33}, EvpMaxMdSize)
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           clientRandom,
+			cipherId:               0x03000000 | cipher, // as reported by OpenSSL
+			handshakeSecret:        hsSecret,
+			handshakeTrafficHash:   hsHash,
+			clientAppTrafficSecret: app,
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", cipher, err)
+		}
+		out := writer.String()
+		n := tc.hash.Size()
+		wantC := hkdf.ExpandLabel(hsSecret[:n], hkdf.ClientHandshakeTrafficLabel, hsHash[:n], n, tc.hash)
+		wantS := hkdf.ExpandLabel(hsSecret[:n], hkdf.ServerHandshakeTrafficLabel, hsHash[:n], n, tc.hash)
+		for _, want := range []string{
+			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientHandshake, clientRandom, wantC),
+			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelServerHandshake, clientRandom, wantS),
+			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, app[:n]),
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("cipher %#x: output missing %q in %q", cipher, want, out)
+			}
+		}
 	}
-	for i := range secret[:32] {
-		secret[i] = byte(i + 1)
-	}
+}
 
-	event := &mockMasterSecretEvent{
-		version:                0x0304,
-		clientRandom:           clientRandom,
-		cipherId:               0, // OpenSSL 3.0.12 may not expose a usable cipher ID.
-		clientAppTrafficSecret: secret,
-	}
-	if err := handler.Handle(event); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
+// TestKeylogHandlerTLS13SecretEndingInZeroNotTruncated is the regression test for
+// trimming trailing zero bytes off secrets whose length was not taken from the
+// cipher suite: a 0x00 last byte is part of the secret, not padding.
+func TestKeylogHandlerTLS13SecretEndingInZeroNotTruncated(t *testing.T) {
+	for _, tc := range []struct {
+		cipher uint32
+		length int
+	}{
+		{uint32(hkdf.TlsAes128GcmSha256), 32},
+		{uint32(hkdf.TlsAes256GcmSha384), 48},
+		{uint32(hkdf.TlsAes128CcmSha256), 32},
+		{uint32(hkdf.TlsAes128Ccm8Sha256), 32},
+		{uint32(hkdf.TlsAegis128lSha256), 32},
+		{uint32(hkdf.TlsAegis256Sha512), 64},
+		{32, 32}, // BoringSSL hash_len
+	} {
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
 
-	want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, secret[:32])
-	if out := writer.String(); out != want {
-		t.Fatalf("keylog output = %q, want 32-byte secret %q", out, want)
+		clientRandom := bytes.Repeat([]byte{2}, Ssl3RandomSize)
+		secret := make([]byte, EvpMaxMdSize)
+		for i := range secret[:tc.length-1] {
+			secret[i] = byte(i + 1)
+		}
+		secret[tc.length-1] = 0x00 // last byte of the secret is legitimately zero
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           clientRandom,
+			cipherId:               tc.cipher,
+			clientAppTrafficSecret: secret,
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", tc.cipher, err)
+		}
+		want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, secret[:tc.length])
+		if out := writer.String(); out != want {
+			t.Errorf("cipher %#x len %d: output = %q, want %q", tc.cipher, tc.length, out, want)
+		}
+	}
+}
+
+func TestKeylogHandlerTLS13UnknownCipherEmitsNothing(t *testing.T) {
+	for _, cipher := range []uint32{0, 31} {
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           bytes.Repeat([]byte{4}, Ssl3RandomSize),
+			cipherId:               cipher,
+			clientAppTrafficSecret: bytes.Repeat([]byte{0x55}, EvpMaxMdSize),
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", cipher, err)
+		}
+		if out := writer.String(); out != "" {
+			t.Fatalf("cipher %#x: unknown suite must emit nothing, got %q", cipher, out)
+		}
+	}
+}
+
+// TLS_AEGIS_256_SHA512 (0x1306) and TLS_AEGIS_128L_SHA256 (0x1307) are
+// assigned IANA cipher suites. They must be emitted with their real hash
+// length instead of being treated as corrupt unknown-cipher events.
+func TestKeylogHandlerTLS13AegisCiphers(t *testing.T) {
+	for _, tc := range []struct {
+		cipher uint32
+		length int
+	}{
+		{uint32(hkdf.TlsAegis256Sha512), 64},
+		{uint32(hkdf.TlsAegis128lSha256), 32},
+	} {
+		writer := newMockKeylogWriter()
+		handler := NewKeylogHandler(writer)
+		secret := bytes.Repeat([]byte{0x5a}, EvpMaxMdSize)
+		event := &mockMasterSecretEvent{
+			version:                0x0304,
+			clientRandom:           bytes.Repeat([]byte{6}, Ssl3RandomSize),
+			cipherId:               tc.cipher,
+			clientAppTrafficSecret: secret,
+		}
+		if err := handler.Handle(event); err != nil {
+			t.Fatalf("cipher %#x: Handle: %v", tc.cipher, err)
+		}
+		want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, event.clientRandom, secret[:tc.length])
+		if out := writer.String(); out != want {
+			t.Fatalf("cipher %#x: output = %q, want %q", tc.cipher, out, want)
+		}
 	}
 }
