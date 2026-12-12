@@ -189,6 +189,11 @@ mapping is `sslVersionBpfMap` in `internal/probe/openssl/libs.go`, which maps
 version ranges to representative ABI/offset-specific objects.
 
 1. Confirm target OpenSSL/BoringSSL identification and the supported range.
+   Several distributions (e.g. Fedora) keep the version string only in
+   `libcrypto`, so detection retries against the sibling libcrypto of any
+   `libssl.so*` path. Unmapped versions downgrade numerically to the highest
+   mapped version that is not newer; verify with `getSslBpfFile` before
+   changing the version map.
 2. Verify relevant `SSL`, `SSL_CTX`, `BIO`, and secret offsets against the
    closest supported ABI.
 3. Reuse an existing object when layouts and hooks are identical. Add a new
