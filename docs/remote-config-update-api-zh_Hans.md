@@ -65,13 +65,16 @@ text 模式使用 `pcapng` 数据源时，两种文件均可选。
 
 | 模块 | 字段 | 定义 |
 | --- | --- | --- |
-| TLS | `opensslpath`、`capturemode`、`text_source`、`keylogfile`、`pcapfile`、`ifname`、`pcapfilter` | [config.go](../internal/probe/openssl/config.go) |
+| TLS | `opensslpath`、`opensslpaths`、`capturemode`、`text_source`、`keylogfile`、`pcapfile`、`ifname`、`pcapfilter` | [config.go](../internal/probe/openssl/config.go) |
 | GoTLS | `elf_path`、`capture_mode`、`text_source`、`keylog_file`、`pcap_file`、`ifname`、`pcap_filter` | [config.go](../internal/probe/gotls/config.go) |
 | GnuTLS | `gnutlspath`、`capturemode`、`text_source`、`keylogfile`、`pcapfile`、`ifname`、`pcapfilter` | [config.go](../internal/probe/gnutls/config.go) |
 
 模式为 `text`、`keylog`、`pcapng`（模式值仍接受 `key`/`pcap`）。核心集成使用
 `text_source: "pcapng"`。自动网卡优先可用默认路由 Ethernet 接口，再按流量计数或 up 接口
 选择；启动日志说明结果，可通过 `ifname` 指定。明文 hook 逐步弃用期间仍保留 `text_source: "hook"`。
+
+`opensslpaths` 是 `opensslpath` 的列表形式（对应可重复的 `--libssl` 参数）。两者会合并并去重；
+配置多个库时每个库单独识别版本，因此必须省略 `sslversion`。
 
 ## 示例
 

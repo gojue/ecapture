@@ -44,12 +44,25 @@ import (
 	"github.com/gojue/ecapture/v2/pkg/util/kernel"
 )
 
+// loadedManager is the eBPF manager of one asset. Libraries that share an
+// asset share one manager.
+type loadedManager struct {
+	asset string
+	mgr   *manager.Manager
+	// capturesPackets marks the single manager that carries the TC
+	// classifiers in pcapng capture.
+	capturesPackets bool
+	// initAttempted is set once Start begins initializing the manager; Close
+	// stops only such managers.
+	initAttempted bool
+}
+
 // Probe implements the OpenSSL TLS tracing probe.
 // Supports Text mode, Keylog mode, and Pcap mode.
 type Probe struct {
 	*base.BaseProbe
 	config           *Config
-	bpfManager       *manager.Manager
+	managers         []*loadedManager
 	eventFuncMaps    map[*ebpf.Map]domain.EventDecoder
 	mapNameToDecoder map[string]domain.EventDecoder // Maps configured in setupManager
 	eventMaps        []*ebpf.Map
@@ -95,6 +108,14 @@ func (p *Probe) Initialize(ctx context.Context, cfg domain.Configuration) error 
 	if handlers.IsPcapngText(opensslConfig.CaptureMode, opensslConfig.TextSource) || handlers.IsModePcapng(opensslConfig.CaptureMode) {
 		opensslConfig.LogCaptureInterface(p.Logger())
 	}
+	if opensslConfig.multipleLibraries() {
+		p.Logger().Info().
+			Strs("openssl_paths", opensslConfig.OpensslPaths).
+			Str("capture_mode", opensslConfig.CaptureMode).
+			Str("text_source", opensslConfig.TextSource).
+			Msg("OpenSSL probe initialized")
+		return nil
+	}
 	p.Logger().Info().
 		Str("openssl_path", opensslConfig.OpensslPath).
 		Str("ssl_version", opensslConfig.SslVersion).
@@ -112,47 +133,42 @@ func (p *Probe) Start(ctx context.Context) error {
 		return err
 	}
 
-	var sslVersion string
-	sslVersion = p.config.SslVersion
-	sslVersion = strings.ToLower(sslVersion)
-
-	if p.config.IsAndroid {
-		p.Logger().Info().Bool("BoringSSL", p.config.IsBoringSSL).Str("sslVersion", sslVersion).Str("SslBpfFile", p.config.SslBpfFile).Str("Android", p.config.AndroidVer).Msg("OpenSSL probe started")
-	} else {
-		p.Logger().Info().Bool("BoringSSL", p.config.IsBoringSSL).Str("sslVersion", sslVersion).Str("SslBpfFile", p.config.SslBpfFile).Msg("OpenSSL probe started")
-	}
-	// Load eBPF bytecode
-	bpfFileName, err := p.BaseProbe.SelectBytecode("bytecode/" + p.config.GetBPFFileName())
-	if err != nil {
-		return errors.NewEBPFLoadError("openssl bytecode selection", err)
+	for _, lib := range p.config.libraries() {
+		sslVersion := strings.ToLower(lib.SslVersion)
+		event := p.Logger().Info().Fields(p.libraryLogFields(lib)).Bool("BoringSSL", lib.IsBoringSSL).Str("sslVersion", sslVersion).Str("SslBpfFile", lib.SslBpfFile)
+		if p.config.IsAndroid {
+			event = event.Str("Android", p.config.AndroidVer)
+		}
+		event.Msg("OpenSSL probe started")
 	}
 
-	// getSslBpfFile
-	p.Logger().Info().Str("file", bpfFileName).Msg("Loading eBPF bytecode")
-
-	// Load from assets
-	byteBuf, err := assets.Asset(bpfFileName)
-	if err != nil {
-		return errors.NewEBPFLoadError(bpfFileName, err)
+	// Libraries that share an eBPF asset share one manager.
+	groups := groupLibrariesByAsset(p.config.libraries())
+	if len(groups) == 0 {
+		return errors.NewConfigurationError("no OpenSSL library to attach", nil)
 	}
 
-	// Setup eBPF manager
-	if err := p.setupManager(); err != nil {
+	// Load the eBPF bytecode of every asset before any output is created
+	bytecode := make(map[string]assetBytecode, len(groups))
+	for _, group := range groups {
+		loaded, err := p.loadBytecode(group.asset)
+		if err != nil {
+			return err
+		}
+		bytecode[group.asset] = loaded
+	}
+
+	// Setup eBPF managers
+	if err := p.setupManager(groups); err != nil {
 		return err
 	}
 
-	// Initialize eBPF manager
-	opts, err := p.getManagerOptions(bpfFileName)
-	if err != nil {
-		return errors.NewEBPFLoadError("openssl CO-RE target BTF", err)
-	}
-	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), opts); err != nil {
-		return errors.NewEBPFLoadError("openssl manager init", err)
-	}
-
-	// Start eBPF manager
-	if err := p.bpfManager.Start(); err != nil {
-		return errors.NewEBPFAttachError("openssl manager start", err)
+	// Initialize and start every manager before any reader exists. On
+	// failure the caller's Close stops the managers already initialized.
+	for _, lm := range p.managers {
+		if err := p.startManager(lm, bytecode[lm.asset]); err != nil {
+			return err
+		}
 	}
 
 	// Retrieve eBPF maps and associate with decoders (configured in setupManager)
@@ -174,24 +190,75 @@ func (p *Probe) Start(ctx context.Context) error {
 	return nil
 }
 
-// retrieveEventMaps retrieves eBPF maps from the manager and creates eventFuncMaps.
+// assetBytecode is the selected bytecode of one library asset.
+type assetBytecode struct {
+	name string
+	buf  []byte
+}
+
+// loadBytecode selects and loads the bytecode of one library asset.
+func (p *Probe) loadBytecode(asset string) (assetBytecode, error) {
+	// Load eBPF bytecode
+	bpfFileName, err := p.BaseProbe.SelectBytecode("bytecode/" + asset)
+	if err != nil {
+		return assetBytecode{}, errors.NewEBPFLoadError("openssl bytecode selection", err)
+	}
+
+	// getSslBpfFile
+	p.Logger().Info().Str("file", bpfFileName).Msg("Loading eBPF bytecode")
+
+	// Load from assets
+	byteBuf, err := assets.Asset(bpfFileName)
+	if err != nil {
+		return assetBytecode{}, errors.NewEBPFLoadError(bpfFileName, err)
+	}
+	return assetBytecode{name: bpfFileName, buf: byteBuf}, nil
+}
+
+// startManager initializes and starts one manager.
+func (p *Probe) startManager(lm *loadedManager, bytecode assetBytecode) error {
+	// Initialize eBPF manager
+	opts, err := p.getManagerOptions(bytecode.name)
+	if err != nil {
+		return errors.NewEBPFLoadError("openssl CO-RE target BTF", err)
+	}
+	lm.initAttempted = true
+	if err := lm.mgr.InitWithOptions(bytes.NewReader(bytecode.buf), opts); err != nil {
+		return errors.NewEBPFLoadError("openssl manager init", err)
+	}
+
+	// Start eBPF manager
+	if err := lm.mgr.Start(); err != nil {
+		return errors.NewEBPFAttachError("openssl manager start", err)
+	}
+	return nil
+}
+
+// retrieveEventMaps retrieves eBPF maps from every manager and creates eventFuncMaps.
 // The decoder mapping by name (mapNameToDecoder) is already configured in setupManager().
 func (p *Probe) retrieveEventMaps() error {
-	// Retrieve all maps that were configured in setupManager
-	for mapName, decoder := range p.mapNameToDecoder {
-		em, found, err := p.bpfManager.GetMap(mapName)
-		if err != nil {
-			return errors.Wrap(errors.ErrCodeEBPFMapAccess, fmt.Sprintf("failed to get %s map", mapName), err)
-		}
-		if !found {
-			// Some maps might not be found (edge case)
-			p.Logger().Warn().Str("map", mapName).Msg("Map not found but was configured")
-			continue
-		}
+	// Retrieve the maps each manager declares that have a decoder
+	for _, lm := range p.managers {
+		for _, m := range lm.mgr.Maps {
+			mapName := m.Name
+			decoder, ok := p.mapNameToDecoder[mapName]
+			if !ok {
+				continue
+			}
+			em, found, err := lm.mgr.GetMap(mapName)
+			if err != nil {
+				return errors.Wrap(errors.ErrCodeEBPFMapAccess, fmt.Sprintf("failed to get %s map", mapName), err)
+			}
+			if !found {
+				// Some maps might not be found (edge case)
+				p.Logger().Warn().Str("map", mapName).Msg("Map not found but was configured")
+				continue
+			}
 
-		// Add to eventMaps and map the actual *ebpf.Map to decoder
-		p.eventMaps = append(p.eventMaps, em)
-		p.eventFuncMaps[em] = decoder
+			// Add to eventMaps and map the actual *ebpf.Map to decoder
+			p.eventMaps = append(p.eventMaps, em)
+			p.eventFuncMaps[em] = decoder
+		}
 	}
 
 	p.Logger().Info().
@@ -224,10 +291,14 @@ func (p *Probe) Close() error {
 	}
 	p.Logger().Debug().Msg("Closing OpenSSL probe")
 
-	// Stop eBPF manager
-	if p.bpfManager != nil {
-		p.Logger().Debug().Msg("Stopping eBPF manager")
-		if err := p.bpfManager.Stop(manager.CleanAll); err != nil {
+	// Stop every eBPF manager that Start tried to initialize, including the
+	// started managers of a partially failed Start.
+	for _, lm := range p.managers {
+		if !lm.initAttempted {
+			continue
+		}
+		p.Logger().Debug().Str("asset", lm.asset).Msg("Stopping eBPF manager")
+		if err := lm.mgr.Stop(manager.CleanAll); err != nil {
 			p.Logger().Warn().Err(err).Msg("Failed to stop eBPF manager")
 		}
 		p.Logger().Debug().Msg("eBPF manager stopped")
@@ -248,22 +319,36 @@ func (p *Probe) SetOutput(w io.Writer) {
 	p.output = w
 }
 
-func (p *Probe) setupManagerText() error {
-	opensslPath := p.config.OpensslPath
-	if opensslPath == "" {
-		return errors.NewConfigurationError("openssl_path is required for OpenSSL probe", nil)
+// libraryLogFields returns the fields that identify a library in per-library
+// log lines. It is empty with a single library, whose log lines are unchanged.
+func (p *Probe) libraryLogFields(lib LibraryInfo) map[string]any {
+	if p.config.multipleLibraries() {
+		return map[string]any{"library": lib.Path}
 	}
+	return nil
+}
 
-	var probes []*manager.Probe
-	var maps []*manager.Map
-	// Base TLS events map (used by all modes for SSL_read/SSL_write data)
-	maps = append(maps, &manager.Map{Name: "tls_events"})
-	maps = append(maps, &manager.Map{Name: "connect_events"})
-	p.mapNameToDecoder["tls_events"] = &tlsEventDecoder{probe: p}
-	p.mapNameToDecoder["connect_events"] = &connectDecoder{probe: p}
+// libraryProbeUIDs makes the probe UIDs of the library at index unique within
+// a manager shared by several libraries. The first library keeps the
+// historical UIDs.
+func libraryProbeUIDs(probes []*manager.Probe, index int) []*manager.Probe {
+	if index == 0 {
+		return probes
+	}
+	for _, probe := range probes {
+		uid := probe.UID
+		if uid == "" {
+			uid = probe.EbpfFuncName
+		}
+		probe.UID = fmt.Sprintf("%s_lib%d", uid, index)
+	}
+	return probes
+}
 
-	// TEXT mode: Only SSL_read/SSL_write probes for data capture
-	probes = []*manager.Probe{
+// textLibraryProbes returns the SSL_read/SSL_write/SSL_set_fd probes of one
+// library.
+func textLibraryProbes(opensslPath string) []*manager.Probe {
+	return []*manager.Probe{
 		{
 			Section:          "uprobe/SSL_write",
 			EbpfFuncName:     "probe_entry_SSL_write",
@@ -289,7 +374,35 @@ func (p *Probe) setupManagerText() error {
 			BinaryPath:       opensslPath,
 		},
 
-		// --------------------------------------------------
+		// ------------------- SSL_set_fd hook-------------------------------------
+		{
+			Section:          "uprobe/SSL_set_fd",
+			EbpfFuncName:     "probe_SSL_set_fd",
+			AttachToFuncName: "SSL_set_fd",
+			BinaryPath:       opensslPath,
+			UID:              "uprobe_ssl_set_fd",
+		},
+		{
+			Section:          "uprobe/SSL_set_rfd",
+			EbpfFuncName:     "probe_SSL_set_fd",
+			AttachToFuncName: "SSL_set_rfd",
+			BinaryPath:       opensslPath,
+			UID:              "uprobe_ssl_set_rfd",
+		},
+		{
+			Section:          "uprobe/SSL_set_wfd",
+			EbpfFuncName:     "probe_SSL_set_fd",
+			AttachToFuncName: "SSL_set_wfd",
+			BinaryPath:       opensslPath,
+			UID:              "uprobe_ssl_set_wfd",
+		},
+	}
+}
+
+// connectTrackingProbes returns the connect/accept tracking kprobes. They are
+// process-wide, so they are attached once, to the first manager.
+func connectTrackingProbes() []*manager.Probe {
+	return []*manager.Probe{
 		{
 			Section:          "kprobe/sys_connect",
 			EbpfFuncName:     "probe_connect",
@@ -332,51 +445,124 @@ func (p *Probe) setupManagerText() error {
 			AttachToFuncName: "tcp_v4_destroy_sock",
 			UID:              "kprobe_tcp_v4_destroy_sock",
 		},
-
-		// --------------------------------------------------
-
-		// openssl masterkey
-		/*{
-			Section:          "uprobe/SSL_write_key",
-			EbpfFuncName:     "probe_ssl_master_key",
-			AttachToFuncName: m.masterHookFuncs,
-			BinaryPath:       binaryPath,
-			UID:              "uprobe_ssl_master_key",
-		},*/
-
-		// ------------------- SSL_set_fd hook-------------------------------------
-		{
-			Section:          "uprobe/SSL_set_fd",
-			EbpfFuncName:     "probe_SSL_set_fd",
-			AttachToFuncName: "SSL_set_fd",
-			BinaryPath:       opensslPath,
-			UID:              "uprobe_ssl_set_fd",
-		},
-		{
-			Section:          "uprobe/SSL_set_rfd",
-			EbpfFuncName:     "probe_SSL_set_fd",
-			AttachToFuncName: "SSL_set_rfd",
-			BinaryPath:       opensslPath,
-			UID:              "uprobe_ssl_set_rfd",
-		},
-		{
-			Section:          "uprobe/SSL_set_wfd",
-			EbpfFuncName:     "probe_SSL_set_fd",
-			AttachToFuncName: "SSL_set_wfd",
-			BinaryPath:       opensslPath,
-			UID:              "uprobe_ssl_set_wfd",
-		},
 	}
+}
 
-	p.bpfManager = &manager.Manager{
-		Probes: probes,
-		Maps:   maps,
+func (p *Probe) setupManagerText(groups []libraryGroup) error {
+	// Base TLS events map (used by all modes for SSL_read/SSL_write data)
+	p.mapNameToDecoder["tls_events"] = &tlsEventDecoder{probe: p}
+	p.mapNameToDecoder["connect_events"] = &connectDecoder{probe: p}
+
+	managers := make([]*loadedManager, 0, len(groups))
+	for gi, group := range groups {
+		var probes []*manager.Probe
+		maps := []*manager.Map{{Name: "tls_events"}}
+		// TEXT mode: Only SSL_read/SSL_write probes for data capture
+		for li, lib := range group.libraries {
+			if lib.Path == "" {
+				return errors.NewConfigurationError("openssl_path is required for OpenSSL probe", nil)
+			}
+			probes = append(probes, libraryProbeUIDs(textLibraryProbes(lib.Path), li)...)
+		}
+		if gi == 0 {
+			maps = append(maps, &manager.Map{Name: "connect_events"})
+			probes = append(probes, connectTrackingProbes()...)
+		}
+		managers = append(managers, &loadedManager{
+			asset: group.asset,
+			mgr:   &manager.Manager{Probes: probes, Maps: maps},
+		})
 	}
+	p.managers = append(p.managers, managers...)
 	return nil
 }
 
-func (p *Probe) setupManagerPcapNG() error {
-	opensslPath := p.config.OpensslPath
+// masterSecretProbes returns the master secret extraction probes of one
+// library and whether they need the bssl_do_handshake_map map.
+func (p *Probe) masterSecretProbes(lib LibraryInfo) ([]*manager.Probe, bool) {
+	opensslPath := lib.Path
+	var probes []*manager.Probe
+	if lib.IsBoringSSL && lib.BoringSSLKeylogAddr != 0 {
+		probes = append(probes, &manager.Probe{
+			Section:          "uprobe/bssl_keylog",
+			EbpfFuncName:     "uprobe_bssl_keylog",
+			AttachToFuncName: "ssl_log_secret",
+			BinaryPath:       opensslPath,
+			UID:              "uprobe_bssl_keylog",
+			UAddress:         lib.BoringSSLKeylogAddr,
+		})
+		return probes, false
+	}
+	if lib.IsBoringSSL {
+		if lib.boringSSLKeylogErr != "" {
+			p.Logger().Warn().Fields(p.libraryLogFields(lib)).Str("reason", lib.boringSSLKeylogErr).
+				Msg("BoringSSL ssl_log_secret unavailable; falling back to SSL_do_handshake")
+		}
+		for _, masterFunc := range lib.MasterHookFuncs {
+			probes = append(probes, &manager.Probe{
+				Section:          "uprobe/bssl_do_handshake",
+				EbpfFuncName:     "uprobe_bssl_do_handshake",
+				AttachToFuncName: masterFunc,
+				BinaryPath:       opensslPath,
+				UID:              fmt.Sprintf("uprobe_bssl_hs_%s", masterFunc),
+			})
+			probes = append(probes, &manager.Probe{
+				Section:          "uretprobe/bssl_do_handshake",
+				EbpfFuncName:     "uretprobe_bssl_do_handshake",
+				AttachToFuncName: masterFunc,
+				BinaryPath:       opensslPath,
+				UID:              fmt.Sprintf("uretprobe_bssl_hs_%s", masterFunc),
+			})
+		}
+		return probes, true
+	}
+	for _, masterFunc := range lib.MasterHookFuncs {
+		probes = append(probes, &manager.Probe{
+			Section:          "uprobe/SSL_write_key",
+			EbpfFuncName:     "probe_ssl_master_key",
+			AttachToFuncName: masterFunc,
+			BinaryPath:       opensslPath,
+			UID:              fmt.Sprintf("uprobe_smk_%s", masterFunc),
+		})
+	}
+	return probes, false
+}
+
+// masterSecretManagers builds one manager per asset group carrying the master
+// secret extraction probes of its libraries. extraProbes and extraMaps are
+// added to the first manager only.
+func (p *Probe) masterSecretManagers(groups []libraryGroup, mode string, extraProbes []*manager.Probe, extraMaps []*manager.Map) []*loadedManager {
+	managers := make([]*loadedManager, 0, len(groups))
+	for gi, group := range groups {
+		// Master secret events map
+		maps := []*manager.Map{{Name: "mastersecret_events"}}
+		var probes []*manager.Probe
+		if gi == 0 {
+			probes = append(probes, extraProbes...)
+			maps = append(maps, extraMaps...)
+		}
+		needsHandshakeMap := false
+		for li, lib := range group.libraries {
+			// Add master secret extraction probes based on OpenSSL version
+			p.Logger().Info().Fields(p.libraryLogFields(lib)).Strs("keylog_hook_funcs", lib.MasterHookFuncs).
+				Msg("Configuring master secret extraction probes for " + mode + " mode")
+			libProbes, needsMap := p.masterSecretProbes(lib)
+			probes = append(probes, libraryProbeUIDs(libProbes, li)...)
+			needsHandshakeMap = needsHandshakeMap || needsMap
+		}
+		if needsHandshakeMap {
+			maps = append(maps, &manager.Map{Name: "bssl_do_handshake_map"})
+		}
+		managers = append(managers, &loadedManager{
+			asset:           group.asset,
+			mgr:             &manager.Manager{Probes: probes, Maps: maps},
+			capturesPackets: gi == 0 && len(extraProbes) > 0,
+		})
+	}
+	return managers
+}
+
+func (p *Probe) setupManagerPcapNG(groups []libraryGroup) error {
 	var probes []*manager.Probe
 	var maps []*manager.Map
 	// PCAP mode: TC probes for network capture + master secret probe
@@ -384,9 +570,13 @@ func (p *Probe) setupManagerPcapNG() error {
 	if p.config.Ifname == "" {
 		return errors.NewConfigurationError("ifname is required for pcap mode", nil)
 	}
-	// Master secret events map for keylog in pcapng
-	maps = append(maps, &manager.Map{Name: "mastersecret_events"})
 	p.mapNameToDecoder["mastersecret_events"] = &masterSecretEventDecoder{}
+
+	// Packet capture is library-independent: the TC classifiers, the socket
+	// send kprobes that attribute packets to processes, and their maps are
+	// attached once, with the first manager. Every manager carries the
+	// master secret probes of its own libraries, and all of them feed the
+	// handlers registered below.
 
 	// Add TC (Traffic Control) classifier probes for packet capture
 	// Ingress: packets coming into the network interface
@@ -420,7 +610,6 @@ func (p *Probe) setupManagerPcapNG() error {
 	// Add TC-related maps for network packet capture
 	maps = append(maps, &manager.Map{Name: "skb_events"})
 	p.mapNameToDecoder["skb_events"] = &packetEventDecoder{}
-	p.mapNameToDecoder["mastersecret_events"] = &masterSecretEventDecoder{}
 
 	// These maps don't need decoders (used internally by eBPF)
 	maps = append(maps, &manager.Map{Name: "skb_data_buffer_heap"})
@@ -429,49 +618,7 @@ func (p *Probe) setupManagerPcapNG() error {
 	p.Logger().Info().Str("ifname", p.config.Ifname).Int("decoder", len(p.mapNameToDecoder)).Msg("Configuring TC probes for network capture in pcapng mode")
 
 	// Add master secret extraction
-	p.Logger().Info().Strs("keylog_hook_funcs", p.config.MasterHookFuncs).Msg("Configuring master secret extraction probes for pcapNG mode")
-	if p.config.IsBoringSSL && p.config.BoringSSLKeylogAddr != 0 {
-		probes = append(probes, &manager.Probe{
-			Section:          "uprobe/bssl_keylog",
-			EbpfFuncName:     "uprobe_bssl_keylog",
-			AttachToFuncName: "ssl_log_secret",
-			BinaryPath:       opensslPath,
-			UID:              "uprobe_bssl_keylog",
-			UAddress:         p.config.BoringSSLKeylogAddr,
-		})
-	} else if p.config.IsBoringSSL {
-		if p.config.boringSSLKeylogErr != "" {
-			p.Logger().Warn().Str("reason", p.config.boringSSLKeylogErr).
-				Msg("BoringSSL ssl_log_secret unavailable; falling back to SSL_do_handshake")
-		}
-		maps = append(maps, &manager.Map{Name: "bssl_do_handshake_map"})
-		for _, masterFunc := range p.config.MasterHookFuncs {
-			probes = append(probes, &manager.Probe{
-				Section:          "uprobe/bssl_do_handshake",
-				EbpfFuncName:     "uprobe_bssl_do_handshake",
-				AttachToFuncName: masterFunc,
-				BinaryPath:       opensslPath,
-				UID:              fmt.Sprintf("uprobe_bssl_hs_%s", masterFunc),
-			})
-			probes = append(probes, &manager.Probe{
-				Section:          "uretprobe/bssl_do_handshake",
-				EbpfFuncName:     "uretprobe_bssl_do_handshake",
-				AttachToFuncName: masterFunc,
-				BinaryPath:       opensslPath,
-				UID:              fmt.Sprintf("uretprobe_bssl_hs_%s", masterFunc),
-			})
-		}
-	} else {
-		for _, masterFunc := range p.config.MasterHookFuncs {
-			probes = append(probes, &manager.Probe{
-				Section:          "uprobe/SSL_write_key",
-				EbpfFuncName:     "probe_ssl_master_key",
-				AttachToFuncName: masterFunc,
-				BinaryPath:       opensslPath,
-				UID:              fmt.Sprintf("uprobe_smk_%s", masterFunc),
-			})
-		}
-	}
+	managers := p.masterSecretManagers(groups, "pcapNG", probes, maps)
 
 	keylogFile := p.config.GetKeylogFile()
 	if keylogFile != "" {
@@ -505,7 +652,7 @@ func (p *Probe) setupManagerPcapNG() error {
 		if err := decrypt.Register(p.Context(), p.Fail, p.Dispatcher(), p.config.Ifname, p.config.PcapFilter, p.Logger(), pcapAddr, p.config.PcapFile, writers.NewRotateConfig(p.config.GetEventRotation()), eventSinks, suppressDefaultText, p.config.DecryptOptions(), p.config.GetRuntimeOutput() != nil && p.config.GetRuntimeOutput().AppendArtifacts); err != nil {
 			return err
 		}
-		p.bpfManager = &manager.Manager{Probes: probes, Maps: maps}
+		p.managers = append(p.managers, managers...)
 		return nil
 	}
 	if pcapAddr == "" {
@@ -560,72 +707,20 @@ func (p *Probe) setupManagerPcapNG() error {
 	p.Logger().Debug().
 		Str("ifname", p.config.Ifname).
 		Msg("Added TC probes, SSL probes, and master secret probe for pcap mode")
-	p.bpfManager = &manager.Manager{
-		Probes: probes,
-		Maps:   maps,
-	}
+	p.managers = append(p.managers, managers...)
 	return nil
 }
 
-func (p *Probe) setupManagerKeyLog() error {
+func (p *Probe) setupManagerKeyLog(groups []libraryGroup) error {
 
 	keylogAddr := p.config.GetEventCollectorAddr()
 	if keylogAddr == "" {
 		return fmt.Errorf("keylog mode requires --keylogfile")
 	}
 
-	opensslPath := p.config.OpensslPath
-	var probes []*manager.Probe
-	var maps []*manager.Map
-	// KEYLOG mode: Master secret extraction probes
-	maps = append(maps, &manager.Map{Name: "mastersecret_events"})
+	// KEYLOG mode: Master secret extraction probes, one manager per asset
 	p.mapNameToDecoder["mastersecret_events"] = &masterSecretEventDecoder{}
-
-	// Add master secret extraction probes based on OpenSSL version
-	p.Logger().Info().Strs("keylog_hook_funcs", p.config.MasterHookFuncs).Msg("Configuring master secret extraction probes for KeyLog mode")
-	probes = make([]*manager.Probe, 0)
-	if p.config.IsBoringSSL && p.config.BoringSSLKeylogAddr != 0 {
-		probes = append(probes, &manager.Probe{
-			Section:          "uprobe/bssl_keylog",
-			EbpfFuncName:     "uprobe_bssl_keylog",
-			AttachToFuncName: "ssl_log_secret",
-			BinaryPath:       opensslPath,
-			UID:              "uprobe_bssl_keylog",
-			UAddress:         p.config.BoringSSLKeylogAddr,
-		})
-	} else if p.config.IsBoringSSL {
-		if p.config.boringSSLKeylogErr != "" {
-			p.Logger().Warn().Str("reason", p.config.boringSSLKeylogErr).
-				Msg("BoringSSL ssl_log_secret unavailable; falling back to SSL_do_handshake")
-		}
-		maps = append(maps, &manager.Map{Name: "bssl_do_handshake_map"})
-		for _, masterFunc := range p.config.MasterHookFuncs {
-			probes = append(probes, &manager.Probe{
-				Section:          "uprobe/bssl_do_handshake",
-				EbpfFuncName:     "uprobe_bssl_do_handshake",
-				AttachToFuncName: masterFunc,
-				BinaryPath:       opensslPath,
-				UID:              fmt.Sprintf("uprobe_bssl_hs_%s", masterFunc),
-			})
-			probes = append(probes, &manager.Probe{
-				Section:          "uretprobe/bssl_do_handshake",
-				EbpfFuncName:     "uretprobe_bssl_do_handshake",
-				AttachToFuncName: masterFunc,
-				BinaryPath:       opensslPath,
-				UID:              fmt.Sprintf("uretprobe_bssl_hs_%s", masterFunc),
-			})
-		}
-	} else {
-		for _, masterFunc := range p.config.MasterHookFuncs {
-			probes = append(probes, &manager.Probe{
-				Section:          "uprobe/SSL_write_key",
-				EbpfFuncName:     "probe_ssl_master_key",
-				AttachToFuncName: masterFunc,
-				BinaryPath:       opensslPath,
-				UID:              fmt.Sprintf("uprobe_smk_%s", masterFunc),
-			})
-		}
-	}
+	managers := p.masterSecretManagers(groups, "KeyLog", nil, nil)
 
 	keylogFileWriter, err := writers.NewWriterFactory().CreateEventSink(writers.EventSinkOptions{
 		Address:      keylogAddr,
@@ -657,55 +752,75 @@ func (p *Probe) setupManagerKeyLog() error {
 	// Don't add it to p.closer to avoid double-close
 	p.Logger().Info().Str("keylog_sink", keylogFileWriter.Name()).Msg("Keylog handler registered")
 
-	p.bpfManager = &manager.Manager{
-		Probes: probes,
-		Maps:   maps,
-	}
+	p.managers = append(p.managers, managers...)
 	return nil
 }
 
-// setupManager configures the eBPF manager with probes and maps.
-// This method also configures decoder mappings by map name (mapNameToDecoder).
-// The actual *ebpf.Map to decoder mapping (eventFuncMaps) is created in retrieveEventMaps().
-func (p *Probe) setupManager() error {
+// setupManager configures one eBPF manager per library asset with probes and
+// maps. This method also configures decoder mappings by map name
+// (mapNameToDecoder). The actual *ebpf.Map to decoder mapping
+// (eventFuncMaps) is created in retrieveEventMaps().
+func (p *Probe) setupManager(groups []libraryGroup) error {
 	var err error
 	// Mode-specific probe and map setup
 	switch p.config.CaptureMode {
 	case handlers.ModeText:
 		if p.config.TextSource == handlers.TextSourcePcapng {
-			err = p.setupManagerPcapNG()
+			err = p.setupManagerPcapNG(groups)
 			if err == nil && p.config.PcapFilter != "" {
-				ebpfFuncs := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-				p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(p.bpfManager, ebpfFuncs, p.config.PcapFilter)
+				p.applyPcapFilter()
 			}
 		} else {
-			err = p.setupManagerText()
+			err = p.setupManagerText(groups)
 		}
 	case handlers.ModeKeylog, handlers.ModeKey:
-		err = p.setupManagerKeyLog()
+		err = p.setupManagerKeyLog(groups)
 	case handlers.ModePcap, handlers.ModePcapng:
-		err = p.setupManagerPcapNG()
+		err = p.setupManagerPcapNG(groups)
 		if err == nil && p.config.PcapFilter != "" {
 			p.Logger().Info().Str("filter", p.config.PcapFilter).Msg("Applying BPF filter to TC probes")
-			ebpfFuncs := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-			p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(p.bpfManager, ebpfFuncs, p.config.PcapFilter)
+			p.applyPcapFilter()
 		}
 	}
 	if err != nil {
 		return err
 	}
-	p.Logger().Info().
-		Str("openssl_path", p.config.OpensslPath).
+
+	numProbes, numMaps := 0, 0
+	for _, lm := range p.managers {
+		numProbes += len(lm.mgr.Probes)
+		numMaps += len(lm.mgr.Maps)
+	}
+	event := p.Logger().Info()
+	if p.config.multipleLibraries() {
+		event = event.Strs("openssl_paths", p.config.OpensslPaths).Int("managers", len(p.managers))
+	} else {
+		event = event.Str("openssl_path", p.config.OpensslPath)
+	}
+	event.
 		Str("capture_mode", p.config.CaptureMode).
-		Int("num_probes", len(p.bpfManager.Probes)).
-		Int("num_maps", len(p.bpfManager.Maps)).
+		Int("num_probes", numProbes).
+		Int("num_maps", numMaps).
 		Msg("Setting up eBPF probes")
 
-	for _, e := range p.bpfManager.Probes {
-		p.Logger().Debug().Str("probe", e.AttachToFuncName).Msg("Configured eBPF probe")
+	for _, lm := range p.managers {
+		for _, e := range lm.mgr.Probes {
+			p.Logger().Debug().Str("probe", e.AttachToFuncName).Msg("Configured eBPF probe")
+		}
 	}
 
 	return nil
+}
+
+// applyPcapFilter patches the configured BPF filter into the TC classifiers
+// of the manager that captures packets.
+func (p *Probe) applyPcapFilter() {
+	ebpfFuncs := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
+	for _, lm := range p.managers {
+		if lm.capturesPackets {
+			lm.mgr.InstructionPatchers = pkgebpf.PrepareInsnPatchers(lm.mgr, ebpfFuncs, p.config.PcapFilter)
+		}
+	}
 }
 
 // getManagerOptions returns eBPF manager options.

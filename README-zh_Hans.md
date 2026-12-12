@@ -136,7 +136,7 @@ Linux 版本包含以下 8 个模块。Android 版本包含 `tls`、`gotls` 和 
 
 ### OpenSSL 模块
 
-eCapture 默认在标准库路径中查找 `libssl`。可通过 `--libssl` 指定目标库。
+eCapture 默认在标准库路径中查找 `libssl`。可通过 `--libssl` 指定目标库；重复传入该参数可在一次运行中同时捕获多个库，例如系统的 `libssl.so.3` 与应用自带的副本。每个库会被单独识别版本，因此 `--ssl_version` 不能与多个 `--libssl` 同时使用。
 
 如果目标程序使用静态编译方式，则可以直接将 `--libssl` 参数设置为该程序的路径。
 
