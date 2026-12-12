@@ -23,16 +23,12 @@ import (
 	"github.com/gojue/ecapture/v2/internal/output/writers"
 )
 
-// maxRetainedTextBuf bounds the reusable render buffer kept between events.
-const maxRetainedTextBuf = 1 << 20
-
 // TextHandler handles events by writing their encoded output to a destination.
 // It delegates formatting to the event itself via String() or StringHex() methods.
 type TextHandler struct {
 	writer   writers.OutputWriter
 	useHex   bool
-	mu       sync.Mutex
-	buf      []byte
+	mu       sync.RWMutex
 	closed   bool
 	closeErr error
 }
@@ -60,19 +56,6 @@ func NewTextHandler(writer writers.OutputWriter, useHex bool) *TextHandler {
 	}
 }
 
-// render formats the event once, preferring StringHex() in hex mode.
-func render(event domain.Event, useHex bool) string {
-	if useHex {
-		type hexStringer interface {
-			StringHex() string
-		}
-		if hs, ok := event.(hexStringer); ok {
-			return hs.StringHex()
-		}
-	}
-	return event.String()
-}
-
 // Handle processes an event and writes its formatted output.
 // The event is responsible for its own formatting via String() or StringHex() methods.
 func (h *TextHandler) Handle(event domain.Event) error {
@@ -82,14 +65,28 @@ func (h *TextHandler) Handle(event domain.Event) error {
 	if !h.Supports(event) {
 		return errors.New(errors.ErrCodeEventDispatch, "text handler does not support event")
 	}
-
-	// Format outside the lock so concurrent readers still render in parallel.
-	output := render(event, h.useHex)
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	if h.closed {
 		return errors.New(errors.ErrCodeEventDispatch, "text handler is closed")
+	}
+
+	// Let the event format itself based on hex mode
+	var output string
+	if h.useHex {
+		// Try StringHex() method first for hex mode
+		type hexStringer interface {
+			StringHex() string
+		}
+		if hs, ok := event.(hexStringer); ok {
+			output = hs.StringHex()
+		} else {
+			// Fallback to regular String() if StringHex() not available
+			output = event.String()
+		}
+	} else {
+		// Regular text mode
+		output = event.String()
 	}
 
 	// Skip empty output (event not ready or filtered out)
@@ -97,18 +94,13 @@ func (h *TextHandler) Handle(event domain.Event) error {
 		return nil
 	}
 
-	// Build the line once in a reused buffer. Every sink behind this handler
-	// writes synchronously or copies (bufio, WebSocket) before Write returns,
-	// so the buffer is not retained.
-	h.buf = append(h.buf[:0], output...)
-	if h.buf[len(h.buf)-1] != '\n' {
-		h.buf = append(h.buf, '\n')
+	// Ensure output ends with newline for readability
+	if output[len(output)-1] != '\n' {
+		output += "\n"
 	}
 
-	_, err := h.writer.Write(h.buf)
-	if cap(h.buf) > maxRetainedTextBuf {
-		h.buf = nil // do not pin a rare oversized event's buffer
-	}
+	// Write to output destination
+	_, err := h.writer.Write([]byte(output))
 	if err != nil {
 		return errors.Wrap(errors.ErrCodeEventDispatch, "failed to write event output", err)
 	}

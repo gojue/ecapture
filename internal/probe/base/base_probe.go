@@ -467,25 +467,18 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 	}
 }
 
-// logDecodedEvent records event identity at debug level. It never renders the
-// event (String) or its payload: the operational logger must not receive
-// captured data, and formatting is wasted work when debug is disabled.
+// Event strings and UUIDs can contain captured data or connection identifiers.
 func (p *BaseProbe) logDecodedEvent(event domain.Event) {
-	ev := p.logger.Debug()
-	if !ev.Enabled() {
-		return
+	if log := p.logger.Debug(); log.Enabled() {
+		log.Str("event_go_type", fmt.Sprintf("%T", event)).Msg("Perf event decoded")
 	}
-	ev.Str("uuid", event.UUID()).
-		Str("event_go_type", fmt.Sprintf("%T", event)).
-		Msg("Perf event decoded")
 }
 
 func (p *BaseProbe) logPerfDispatchDebug(phase string, mn domain.MonoNsEvent) {
-	if !p.logger.Debug().Enabled() {
-		return
-	}
 	// Substrings "no reorder" / "after reorder" are relied on by external log verification tools.
-	p.logger.Debug().Msgf("%s perf dispatch (%s) mono_ns=%d", p.name, phase, mn.PerfMonoNs())
+	if log := p.logger.Debug(); log.Enabled() {
+		log.Msgf("%s perf dispatch (%s) mono_ns=%d", p.name, phase, mn.PerfMonoNs())
+	}
 }
 
 // preprocessEvent reports whether the event should enter output dispatch.

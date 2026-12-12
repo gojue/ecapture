@@ -220,33 +220,29 @@ func (m *mockCloser) Close() error {
 
 type secretEvent struct {
 	domain.Event
-	stringCalls int
+	calls int
 }
 
-func (e *secretEvent) String() string { e.stringCalls++; return "SECRET" }
-func (e *secretEvent) UUID() string   { return "uuid-1234" }
+func (e *secretEvent) String() string { e.calls++; return "captured-payload" }
+func (e *secretEvent) UUID() string   { e.calls++; return "client-random" }
 
 func TestLogDecodedEventDoesNotRenderPayload(t *testing.T) {
 	var buf bytes.Buffer
 	p := NewBaseProbe("test-probe")
-	p.logger = logger.New(&buf, true)
 	ev := &secretEvent{}
-	p.logDecodedEvent(ev)
-	if ev.stringCalls != 0 {
-		t.Fatalf("String() called %d times, want 0", ev.stringCalls)
-	}
-	out := buf.String()
-	if strings.Contains(out, "SECRET") {
-		t.Fatalf("payload leaked into log: %q", out)
-	}
-	if !strings.Contains(out, "uuid-1234") || !strings.Contains(out, "Perf event decoded") {
-		t.Fatalf("log missing uuid/message: %q", out)
-	}
-
-	buf.Reset()
-	p.logger = logger.New(&buf, false)
-	p.logDecodedEvent(ev)
-	if buf.Len() != 0 || ev.stringCalls != 0 {
-		t.Fatalf("info level wrote %q (String calls %d)", buf.String(), ev.stringCalls)
+	for _, debug := range []bool{false, true} {
+		buf.Reset()
+		p.logger = logger.New(&buf, debug).WithProbe(p.name)
+		p.logDecodedEvent(ev)
+		out := buf.String()
+		if ev.calls != 0 || strings.Contains(out, "captured-payload") || strings.Contains(out, "client-random") {
+			t.Fatalf("debug=%v: accessed captured data or identity: %q", debug, out)
+		}
+		if !debug && out != "" {
+			t.Fatalf("unexpected log with debug disabled: %q", out)
+		}
+		if debug && (!strings.Contains(out, p.name) || !strings.Contains(out, "secretEvent") || !strings.Contains(out, "Perf event decoded")) {
+			t.Fatalf("missing probe, event type or message: %q", out)
+		}
 	}
 }
