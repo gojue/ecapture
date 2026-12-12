@@ -17,6 +17,7 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -92,8 +93,8 @@ func (h *PublisherHandler) envelope(event domain.Event, sequence uint64) domain.
 	if h.format == domain.CaptureFormatKeylog || h.format == domain.CaptureFormatPcapng {
 		envelope.Sensitivity = domain.SensitivitySensitive
 	}
-	if value, ok := event.(interface{ GetTimestampTime() time.Time }); ok {
-		if timestamp := value.GetTimestampTime(); !timestamp.IsZero() {
+	if value, ok := event.(domain.WallClockEvent); ok {
+		if timestamp := value.WallTime(); !timestamp.IsZero() {
 			envelope.Timestamp = timestamp
 		}
 	} else if value, ok := event.(interface{ GetTimestamp() time.Time }); ok {
@@ -101,7 +102,8 @@ func (h *PublisherHandler) envelope(event domain.Event, sequence uint64) domain.
 			envelope.Timestamp = timestamp
 		}
 	} else if value, ok := event.(interface{ GetTimestamp() uint64 }); ok {
-		if timestamp := value.GetTimestamp(); timestamp != 0 {
+		// Only explicitly marked events need monotonic conversion above.
+		if timestamp := value.GetTimestamp(); timestamp != 0 && timestamp <= math.MaxInt64 {
 			envelope.Timestamp = time.Unix(0, int64(timestamp))
 		}
 	}

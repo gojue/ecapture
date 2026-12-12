@@ -153,6 +153,12 @@ MySQL, and PostgreSQL return their raw `Timestamp`. A decoder without a
 qualifying prototype falls back to the ordinary reader and logs that reorder
 was ignored.
 
+Hook text events expose capture time through `domain.WallClockEvent.WallTime`
+or NSPR's existing `GetTimestamp() time.Time`. Use `clock.MonoToWall` for
+monotonic nanoseconds. Missing or unrepresentable samples fall back to the
+current time. Preserve Unix nanoseconds from other text events and keep
+pcapng packet conversion separate.
+
 Reorder is per reader/map, not a global timeline across maps. The bounded
 queue flushes under pressure, drains after the lag window when the reader goes
 idle (a read deadline is armed while events are pending), and drains on reader
