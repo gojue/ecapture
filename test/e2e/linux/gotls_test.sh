@@ -244,9 +244,10 @@ case_text_pcapng_http2_keepalive() {
     local pcap_file="$WORK_DIR/reassembly-h2.pcapng"
     local client_log="$WORK_DIR/reassembly-h2.client.log"
     local request_body="$WORK_DIR/reassembly-h2.request.body"
-    local i
+    local i authority
 
     start_http_reassembly_fixture true || return 1
+    authority="${HTTP_REASSEMBLY_URL#https://}"
     start_capture "$capture_log" gotls --elfpath "$HTTP_REASSEMBLY_CLIENT" --model text \
         --text-source pcapng --output "$operational_log.logs.jsonl" --output "$event_file.events.jsonl" \
         --ifname lo --pcapfile "$pcap_file" "tcp port $HTTP_REASSEMBLY_PORT" || {
@@ -274,11 +275,16 @@ case_text_pcapng_http2_keepalive() {
 
     assert_no_capture_errors "$capture_log" || return 1
     assert_file_contains "$event_file" "$E2E_TOKEN" "decrypted HTTP/2 body" || return 1
-    grep -Eq 'http/2 request .*host="[^"]+"' "$event_file" || return 1
     grep -Eq 'http/2 response .*host="[^"]+"' "$event_file" || return 1
     for ((i = 0; i < request_count; i++)); do
-        if ! grep -Fq -- "/echo?req=$i " "$event_file"; then
-            log_error "HTTP/2 keep-alive request $i not captured"
+        # Each POST must carry the fixture authority, even when HPACK reuses it.
+        if ! awk -v path="/echo?req=$i" -v authority="$authority" '
+            $1 == "POST" && $2 == path && prev ~ / http\/2 request / &&
+                index(prev, " host=\"" authority "\" domain_source=\":authority\"") { found = 1 }
+            { prev = $0 }
+            END { exit !found }
+        ' "$event_file"; then
+            log_error "HTTP/2 keep-alive request $i missing or has incorrect :authority"
             return 1
         fi
     done
