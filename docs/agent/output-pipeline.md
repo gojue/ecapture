@@ -68,6 +68,22 @@ queueing them; its serving goroutine serializes encoder writes.
 encoder and sink, then closes the sink. Close is
 idempotent and failures from every layer are joined and returned.
 
+A local capture session (`NewSession`, and `NewLowLatencySession` behind the
+decrypted-text path) bounds the packets it has accepted but not yet handed to
+its sink, including the batch held for the DSB grace period or blocked in a
+slow sink, to 256 MiB charged as data + argv + 128 bytes per packet. When the
+bound is reached the newest packet is dropped without an error; DSBs and the
+section/interface header blocks are never dropped. Drops are counted
+(`Session.DroppedPackets`), logged as one `pcapng packet queue full` warning
+per second, and summarized at Close; the strict E2E log check treats that
+warning as a failure. A dropped packet leaves a TCP sequence gap: the
+decryption SDK does not emit plaintext past the gap for that direction, so
+decrypted output for that connection is incomplete, never misaligned. If the
+SDK's out-of-order buffer for that direction then exceeds its limit, the SDK
+closes the connection and returns the reassembly error when the stream ends,
+which the decrypted-text pipeline reports as a failure. Network subscriber
+sessions keep their strict 4 MiB `ErrQueueFull` bound instead.
+
 Typed destinations implement `OperationalLogSink` or `CapturedEventSink`.
 The internal `stream.Server` implements both contracts and is deliberately
 not an `io.Writer` or ByteSink. The zerolog adapter exists only at the
