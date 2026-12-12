@@ -587,8 +587,17 @@ func TestKeylogHandler_TLS13_BoringSSLHashLen(t *testing.T) {
 	}
 }
 
-func TestKeylogHandlerTLS13CCMCiphers(t *testing.T) {
-	for _, cipher := range []uint32{uint32(hkdf.TlsAes128CcmSha256), uint32(hkdf.TlsAes128Ccm8Sha256)} {
+func TestKeylogHandlerTLS13HandshakeCiphers(t *testing.T) {
+	for _, tc := range []struct {
+		cipher uint16
+		hash   crypto.Hash
+	}{
+		{hkdf.TlsAes128CcmSha256, crypto.SHA256},
+		{hkdf.TlsAes128Ccm8Sha256, crypto.SHA256},
+		{hkdf.TlsAes256GcmSha384, crypto.SHA384},
+		{hkdf.TlsAegis256Sha512, crypto.SHA512},
+	} {
+		cipher := uint32(tc.cipher)
 		writer := newMockKeylogWriter()
 		handler := NewKeylogHandler(writer)
 
@@ -608,12 +617,13 @@ func TestKeylogHandlerTLS13CCMCiphers(t *testing.T) {
 			t.Fatalf("cipher %#x: Handle: %v", cipher, err)
 		}
 		out := writer.String()
-		wantC := hkdf.ExpandLabel(hsSecret[:32], hkdf.ClientHandshakeTrafficLabel, hsHash[:32], 32, crypto.SHA256)
-		wantS := hkdf.ExpandLabel(hsSecret[:32], hkdf.ServerHandshakeTrafficLabel, hsHash[:32], 32, crypto.SHA256)
+		n := tc.hash.Size()
+		wantC := hkdf.ExpandLabel(hsSecret[:n], hkdf.ClientHandshakeTrafficLabel, hsHash[:n], n, tc.hash)
+		wantS := hkdf.ExpandLabel(hsSecret[:n], hkdf.ServerHandshakeTrafficLabel, hsHash[:n], n, tc.hash)
 		for _, want := range []string{
 			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientHandshake, clientRandom, wantC),
 			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelServerHandshake, clientRandom, wantS),
-			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, app[:32]),
+			fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, clientRandom, app[:n]),
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("cipher %#x: output missing %q in %q", cipher, want, out)
@@ -631,6 +641,7 @@ func TestKeylogHandlerTLS13SecretEndingInZeroNotTruncated(t *testing.T) {
 		length int
 	}{
 		{uint32(hkdf.TlsAes128GcmSha256), 32},
+		{uint32(hkdf.TlsAes256GcmSha384), 48},
 		{uint32(hkdf.TlsAes128CcmSha256), 32},
 		{uint32(hkdf.TlsAes128Ccm8Sha256), 32},
 		{uint32(hkdf.TlsAegis128lSha256), 32},

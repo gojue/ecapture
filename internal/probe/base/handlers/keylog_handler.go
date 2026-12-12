@@ -16,6 +16,8 @@ package handlers
 
 import (
 	"crypto"
+	_ "crypto/sha256" // Register SHA-256 for HKDF.
+	_ "crypto/sha512" // Register SHA-384 and SHA-512 for HKDF.
 	stderrors "errors"
 	"fmt"
 	"sync"
@@ -353,7 +355,10 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 		hkdf.TlsAegis128lSha256:
 		length = 32
 		transcript = crypto.SHA256
-	case hkdf.TlsAes256GcmSha384, hkdf.TlsAegis256Sha512:
+	case hkdf.TlsAes256GcmSha384:
+		length = 48
+		transcript = crypto.SHA384
+	case hkdf.TlsAegis256Sha512:
 		length = 64
 		transcript = crypto.SHA512
 	default:
