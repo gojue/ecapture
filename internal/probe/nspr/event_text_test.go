@@ -21,35 +21,30 @@ func newPayloadEvent(payload string) *TLSDataEvent {
 }
 
 func TestTLSDataEventStringIncludesPayload(t *testing.T) {
-	e := newPayloadEvent("GET / HTTP/1.1")
-	s := e.String()
-	for _, want := range []string{"PID:1 TID:2 Comm:firefox WRITE (14 bytes):\n", "GET / HTTP/1.1"} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("String() missing %q: %q", want, s)
+	const payload = "read\r\n\x00data"
+	e := newPayloadEvent(payload + "stale")
+	e.DataLen = int32(len(payload))
+	for dataType, direction := range map[int64]string{DataTypeWrite: "write", DataTypeRead: "read"} {
+		e.DataType = dataType
+		got := e.String()
+		if !strings.HasSuffix(got, "Direction: "+direction+", DataLen: 11}\n"+payload) {
+			t.Fatalf("unexpected %s output: %q", direction, got)
 		}
-	}
-	h := e.StringHex()
-	for _, want := range []string{"WRITE (14 bytes, hex):\n", "474554202f20485454502f312e31"} {
-		if !strings.Contains(h, want) {
-			t.Fatalf("StringHex() missing %q: %q", want, h)
+		if got := e.StringHex(); !strings.HasSuffix(got, "Data(hex): 726561640d0a0064617461}") {
+			t.Fatalf("unexpected hex output: %q", got)
 		}
-	}
-	read := newPayloadEvent("x")
-	read.DataType = DataTypeRead
-	if !strings.Contains(read.String(), " READ (1 bytes):\nx") {
-		t.Fatalf("read direction not rendered: %q", read.String())
 	}
 }
 
 func TestTLSDataEventStringHandlesInvalidLength(t *testing.T) {
 	e := newPayloadEvent("abc")
 	e.DataLen = -1
-	if s := e.String(); !strings.HasSuffix(s, "(-1 bytes):\n") {
-		t.Fatalf("negative DataLen must render no payload: %q", s)
+	if got := e.String(); !strings.HasSuffix(got, "DataLen: -1}\n") {
+		t.Fatalf("negative length exposed data: %q", got)
 	}
 	e.DataLen = MaxDataSize + 1
-	if got := len(e.String()); got < MaxDataSize {
-		t.Fatalf("oversized DataLen must render the bounded buffer, got %d bytes", got)
+	if _, payload, ok := strings.Cut(e.String(), "\n"); !ok || len(payload) != MaxDataSize {
+		t.Fatalf("oversized length rendered %d payload bytes", len(payload))
 	}
 }
 
