@@ -147,8 +147,20 @@ func TestJSONRecordsRoundTripAllFormats(t *testing.T) {
 	if err := p.PublishLog(context.Background(), domain.OperationalLogRecord{Module: "gotls", Message: "ready\nnow"}); err != nil {
 		t.Fatal(err)
 	}
+	const (
+		uuid     = "connection-a"
+		streamID = "3"
+		sequence = 1<<53 + 1 // Rounding through float64 would lose the low bit.
+	)
 	for _, format := range []domain.CaptureFormat{domain.CaptureFormatText, domain.CaptureFormatKeylog, domain.CaptureFormatPcapng} {
-		if err := p.PublishEvent(context.Background(), domain.CapturedEventEnvelope{Module: "gotls", Format: format, Payload: []byte{0, '\n', 255}, Timestamp: time.Unix(123, 0), ProcessArgs: []byte("a\x00b"), TLS: map[string]string{"version": "1.3"}}); err != nil {
+		event := domain.CapturedEventEnvelope{
+			Module: "gotls", Format: format, Payload: []byte{0, '\n', 255}, Timestamp: time.Unix(123, 0),
+			ProcessArgs: []byte("a\x00b"), TLS: map[string]string{"version": "1.3"},
+		}
+		if format == domain.CaptureFormatText {
+			event.UUID, event.StreamID, event.Sequence = uuid, streamID, sequence
+		}
+		if err := p.PublishEvent(context.Background(), event); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -175,8 +187,12 @@ func TestJSONRecordsRoundTripAllFormats(t *testing.T) {
 			}
 			continue
 		case 1:
-			data = entry.GetEventPayload().GetText().GetPayload()
-			if string(entry.GetEventPayload().GetText().GetProcessArgs()) != "a\x00b" {
+			text := entry.GetEventPayload().GetText()
+			data = text.GetPayload()
+			if text.GetUuid() != uuid || text.GetStreamId() != streamID || text.GetSequence() != sequence {
+				t.Fatalf("text metadata changed: uuid=%q stream_id=%q sequence=%d", text.GetUuid(), text.GetStreamId(), text.GetSequence())
+			}
+			if string(text.GetProcessArgs()) != "a\x00b" {
 				t.Fatal("argv lost")
 			}
 		case 2:
