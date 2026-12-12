@@ -161,6 +161,11 @@ Every benchmark invocation preserves a mode-0700 artifact directory and writes:
 Negative `throughput_delta_pct` is overhead. Positive `p99_delta_pct` is added
 tail latency. In text mode, `marker_loss_pct` is calculated from unique request
 and response markers, with `2 * BENCH_REQUESTS` expected per capture run.
+Each direction counts IDs from 1 through `BENCH_REQUESTS` once. IDs are padded
+to at least six digits. Duplicate or out-of-range IDs cannot replace a missing
+marker. On Linux, run `bash test/benchmark/tls/marker_count_test.sh` to check
+the counting logic with synthetic markers.
+
 In keylog mode, marker fields are `-`; `captured_keylog_records` counts exact
 matches to the client references and `keylog_loss_pct` reports missing matches.
 The original text columns retain their order; inapplicable fields are `-`.

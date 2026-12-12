@@ -284,12 +284,18 @@ wait_for_batch() {
 
 count_unique_markers() {
     local event_log="$1"
-    local marker_pattern="$2"
+    local marker_prefix="$2"
     if [[ ! -s "$event_log" ]]; then
         printf '0\n'
         return 0
     fi
-    { grep -aoE "$marker_pattern" "$event_log" || true; } | sort -u | awk 'END {print NR}'
+    # %06d sets a minimum width. Keep the whole ID and count only IDs issued by this run.
+    { grep -aoE "${marker_prefix}[0-9]{6,}" "$event_log" || [[ $? == 1 ]]; } |
+        LC_ALL=C sort -u |
+        awk -F_ -v limit="$BENCH_REQUESTS" '
+            length($NF) > 6 && substr($NF, 1, 1) == "0" {next}
+            $NF >= 1 && $NF <= limit {count++}
+            END {print count + 0}'
 }
 
 sum_lost_samples() {
@@ -418,8 +424,8 @@ run_load() {
     if [[ "$phase" == "capture" ]]; then
         local missing_records=0 records_incomplete=0
         if [[ "$BENCH_MODE" == "text" ]]; then
-            captured_requests="$(count_unique_markers "$event_log" "${prefix}REQ_[0-9]{6}")"
-            captured_responses="$(count_unique_markers "$event_log" "${prefix}RESP_[0-9]{6}")"
+            captured_requests="$(count_unique_markers "$event_log" "${prefix}REQ_")"
+            captured_responses="$(count_unique_markers "$event_log" "${prefix}RESP_")"
             missing_records="$((BENCH_REQUESTS * 2 - captured_requests - captured_responses))"
             loss_pct="$(awk -v expected="$((BENCH_REQUESTS * 2))" -v missing="$missing_records" \
                 'BEGIN {if (missing < 0) missing = 0; printf "%.4f", missing * 100 / expected}')"
@@ -520,4 +526,6 @@ main() {
     fi
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
