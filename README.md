@@ -182,6 +182,13 @@ sudo ecapture gnutls -m text --text-source=pcapng --gnutls /path/to/libgnutls.so
 The decryptor waits for TLS secrets that may appear in a DSB after the
 corresponding packets. HTTP/3 over QUIC v1/v2 has GoTLS test fixtures;
 support depends on the TLS backend supplying the required secrets.
+
+For a running native OpenSSL QUIC server, use
+`ecapture tls --model text --text-source pcapng -i <interface>` on the interface
+carrying its UDP traffic. With OpenSSL 3.5.5 and QUIC v1, eCapture can show
+the completed HTTP/3 request and response on each request stream of connections
+established after capture starts.
+
 The following options require text mode with the pcapng source:
 
 | Option | Output / selection |
