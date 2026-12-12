@@ -97,7 +97,8 @@ type Config struct {
 	goSymTab       *gosym.Table
 	goSymEntryMode symbolEntryMode
 	goElfArch      string    //
-	goElf          *elf.File //
+	goElf          *elf.File // only set while parserGoElf runs; closed afterwards
+	parsed         bool      // true once parserGoElf succeeded
 }
 
 // NewConfig creates a new GoTLS config with default values
@@ -119,7 +120,7 @@ func (c *Config) Validate() error {
 
 	// Preserve parsed ELF state across repeated validation. Runtime validation is
 	// allowed to run in both the CLI and BaseProbe.Initialize.
-	if c.goElf == nil {
+	if !c.parsed {
 		if err := c.parserGoElf(); err != nil {
 			return fmt.Errorf("failed to parse Go ELF file: %w", err)
 		}
@@ -138,12 +139,31 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func (c *Config) parserGoElf() error {
+// goVersionAfter is satisfied by *proc.GoVersion.
+type goVersionAfter interface {
+	After(major, minor int) bool
+}
+
+// registerABIFor reports whether the Go toolchain uses the register-based ABI
+// for the given GOARCH: amd64 since Go 1.17 (golang/go#40724), arm64 since
+// Go 1.18, and loong64 always (the port only exists since Go 1.19).
+func registerABIFor(arch string, ver goVersionAfter) bool {
+	switch arch {
+	case "amd64":
+		return ver.After(1, 16)
+	case "arm64":
+		return ver.After(1, 17)
+	case "loong64":
+		return true
+	}
+	return false
+}
+
+func (c *Config) parserGoElf() (err error) {
 	// Detect Go version
 	if c.ElfPath == "" {
 		return fmt.Errorf("no ELF path specified")
 	}
-	var err error
 	_, err = os.Stat(c.ElfPath)
 	if err != nil {
 		return err
@@ -160,16 +180,19 @@ func (c *Config) parserGoElf() error {
 		return err
 	}
 
-	// supported at 1.17 via https://github.com/golang/go/issues/40724
-	if ver.After(1, 17) {
-		c.IsRegisterABI = true
-	}
-
 	var goElf *elf.File
 	goElf, err = elf.Open(c.ElfPath)
 	if err != nil {
 		return err
 	}
+	// The ELF is only needed while resolving symbols; always release the fd.
+	defer func() {
+		_ = goElf.Close()
+		c.goElf = nil
+		if err == nil {
+			c.parsed = true
+		}
+	}()
 
 	var goElfArch, machineStr string
 	machineStr = goElf.FileHeader.Machine.String()
@@ -197,6 +220,7 @@ func (c *Config) parserGoElf() error {
 	}
 	c.goElfArch = goElfArch
 	c.goElf = goElf
+	c.IsRegisterABI = registerABIFor(goElfArch, ver)
 	// If built with PIE and stripped, gopclntab is
 	// unlabeled and nested under .data.rel.ro.
 	for _, bs := range c.BuildInfo.Settings {

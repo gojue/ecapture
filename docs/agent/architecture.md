@@ -170,6 +170,8 @@ The dispatcher has important semantics:
 - Slow handlers block the reader that called dispatch.
 - Multiple map readers can enter the same handler concurrently.
 - Perf reorder is local to one map/reader, never a global order across maps.
+  With sparse traffic, held-back events are emitted after the lag window
+  even if no more events arrive (read deadline plus `flushAll`).
 - Byte-backed handler registration uses handler and sink names; typed
   publisher handlers have a nil `Writer()` and a self-contained unique name.
 - Dispatch aggregates every supported-handler failure. Successful fan-out
