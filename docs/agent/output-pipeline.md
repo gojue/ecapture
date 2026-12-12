@@ -210,7 +210,8 @@ publisher copies this non-secret handshake snapshot into v2 `TextEvent.tls`
 formatted TEXT payload. Version/cipher/ALPN are observed selections, while
 JA3/JA4 and SNI come from the first wire ClientHello (Outer for ECH). Missing observations
 remain absent. SDK v1.4.3 introduced this optional metadata; the current
-dependency in `go.mod` is v1.4.4.
+dependency in `go.mod` is v1.4.5. This version waits for missing TCP bytes
+before acting on an early FIN.
 
 `config.DecryptConfig` holds the shared serializable parsing options for TLS,
 GoTLS and GnuTLS. `--text-protocol` selects DoT/DoH/DoQ/MQTT/Redis;
