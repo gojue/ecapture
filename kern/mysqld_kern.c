@@ -28,7 +28,7 @@ struct data_t {
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __type(key, u32);
+    __type(key, u64);  // full pid_tgid: mysqld runs one query per thread
     __type(value, struct data_t);
     __uint(max_entries, 1024);
 } sql_hash SEC(".maps");
@@ -68,10 +68,8 @@ int mysql56_query(struct pt_regs *ctx) {
         return 0;
     }
 
-    u64 len = (u64)PT_REGS_PARM4(ctx);
-    if (len < 0) {
-        return 0;
-    }
+    // packet_length is an unsigned int: drop any stale upper register bits.
+    u64 len = (u32)PT_REGS_PARM4(ctx);
 
     struct data_t data = {};
     data.pid = pid;     // only process id
@@ -84,7 +82,7 @@ int mysql56_query(struct pt_regs *ctx) {
 
     bpf_probe_read_user(&data.query, len, (void *)PT_REGS_PARM3(ctx));
 
-    bpf_map_update_elem(&sql_hash, &pid, &data, BPF_ANY);
+    bpf_map_update_elem(&sql_hash, &current_pid_tgid, &data, BPF_ANY);
     //    bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU,
     //    &data,sizeof(data));
     return 0;
@@ -106,14 +104,13 @@ int mysql56_query_return(struct pt_regs *ctx) {
     //                                                blocking = true);
 
     u64 current_pid_tgid = bpf_get_current_pid_tgid();
-    u32 pid = current_pid_tgid >> 32;
 
     if (!passes_filter(ctx)) {
         return 0;
     }
 
     s8 command_return = (u64)PT_REGS_RC(ctx);
-    struct data_t *data = bpf_map_lookup_elem(&sql_hash, &pid);
+    struct data_t *data = bpf_map_lookup_elem(&sql_hash, &current_pid_tgid);
     if (!data) {
         return 0;  // missed start
     }
@@ -121,6 +118,7 @@ int mysql56_query_return(struct pt_regs *ctx) {
     data->retval = command_return;
     debug_bpf_printk("mysql query return :%d\n", command_return);
     bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, data, sizeof(struct data_t));
+    bpf_map_delete_elem(&sql_hash, &current_pid_tgid);
     return 0;
 }
 
@@ -190,13 +188,14 @@ int mysql57_query(struct pt_regs *ctx) {
     struct COM_QUERY_DATA query;
     bpf_probe_read_user(&query, sizeof(query), st);
     bpf_probe_read_user(&data.query, sizeof(data.query), query.query);
-    bpf_probe_read_user(&data.alllen, sizeof(data.alllen), &query.length);
+    // query was already copied to the BPF stack: assign, do not probe-read.
+    data.alllen = query.length;
     len = data.alllen;
     len = (len < MAX_DATA_SIZE_MYSQL ? (len & (MAX_DATA_SIZE_MYSQL - 1)) : MAX_DATA_SIZE_MYSQL);
     data.len = len;
     bpf_get_current_comm(&data.comm, sizeof(data.comm));
 
-    bpf_map_update_elem(&sql_hash, &pid, &data, BPF_ANY);
+    bpf_map_update_elem(&sql_hash, &current_pid_tgid, &data, BPF_ANY);
     //    bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU,
     //    &data,sizeof(data));
     return 0;
@@ -210,14 +209,13 @@ int mysql57_query(struct pt_regs *ctx) {
 SEC("uretprobe/dispatch_command_57")
 int mysql57_query_return(struct pt_regs *ctx) {
     u64 current_pid_tgid = bpf_get_current_pid_tgid();
-    u32 pid = current_pid_tgid >> 32;
 
     if (!passes_filter(ctx)) {
         return 0;
     }
 
     u8 command_return = (u64)PT_REGS_RC(ctx);
-    struct data_t *data = bpf_map_lookup_elem(&sql_hash, &pid);
+    struct data_t *data = bpf_map_lookup_elem(&sql_hash, &current_pid_tgid);
     if (!data) {
         return 0;  // missed start
     }
@@ -229,6 +227,7 @@ int mysql57_query_return(struct pt_regs *ctx) {
         data->retval = command_return;
     }
     bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, data, sizeof(struct data_t));
+    bpf_map_delete_elem(&sql_hash, &current_pid_tgid);
 
     return 0;
 }
