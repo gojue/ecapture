@@ -90,3 +90,27 @@ func TestOpenSSLUserReadsUseExplicitUntaggedHelper(t *testing.T) {
 		t.Fatal("openssl_probe_read_user must normalize its source pointer before reading user memory")
 	}
 }
+
+// OpenSSL 3.2+ shares the SSL header with QUIC objects. Only a successful
+// type read identifying SSL_CONNECTION permits using the TLS layout.
+func TestOpenSSLConnectionLayoutGuard(t *testing.T) {
+	header := readKernelSource(t, "openssl.h")
+	guard := regexp.MustCompile(`(?s)#ifdef SSL_ST_TYPE\s+int type;\s+return openssl_probe_read_user\(&type,[^;]*SSL_ST_TYPE\) == 0\s*&&\s*type == SSL_TYPE_SSL_CONNECTION;`)
+	if !guard.MatchString(header) {
+		t.Fatal("unreadable and non-connection SSL objects must fail the layout check")
+	}
+
+	// The hook still records the I/O buffer when it skips the TLS metadata.
+	_, entry, ok := strings.Cut(header, "if (openssl_is_connection(ssl)) {")
+	metadata, rest, end := strings.Cut(entry, "\n    }")
+	if !ok || !end || !strings.Contains(metadata, "SSL_ST_VERSION") ||
+		!strings.Contains(metadata, "process_SSL_bio(") || !strings.Contains(rest, "active_ssl_buf_t.buf = buf") {
+		t.Fatal("guard both TLS metadata reads while keeping the I/O event")
+	}
+
+	key := readKernelSource(t, "openssl_masterkey_3.2.h")
+	beforeFields, _, ok := strings.Cut(key, "SSL_CONNECTION_ST_VERSION")
+	if !ok || !strings.Contains(beforeFields, "if (!openssl_is_connection(ssl_st_ptr)) {\n        return 0;") {
+		t.Fatal("reject unsupported SSL objects before reading connection fields")
+	}
+}

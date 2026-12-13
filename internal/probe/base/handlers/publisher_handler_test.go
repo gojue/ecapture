@@ -18,8 +18,12 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 type recordingEventPublisher struct {
@@ -170,5 +174,43 @@ func TestTextPublisherUsesFormattedPayloadEvenWhenRawBytesExist(t *testing.T) {
 	envelope := publisher.last(t)
 	if string(envelope.Payload) != event.StringHex() || envelope.OriginalLength != 7 {
 		t.Fatalf("formatted payload or original byte length lost: %#v", envelope)
+	}
+}
+
+type monotonicTextEvent struct{ *mockTLSDataEvent }
+
+func (e *monotonicTextEvent) WallTime() time.Time {
+	return clock.MonoToWall(e.timestamp)
+}
+
+func TestPublisherHandlerPreservesCaptureTime(t *testing.T) {
+	publisher := &recordingEventPublisher{}
+	handler, err := NewPublisherHandler(publisher, domain.CaptureFormatText, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const delay = 5 * time.Second
+	var mono unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono); err != nil {
+		t.Fatal(err)
+	}
+	if mono.Nano() <= int64(delay) {
+		t.Skip("shorter uptime than the simulated dispatch delay")
+	}
+	want := time.Now().Add(-delay)
+	event := &monotonicTextEvent{&mockTLSDataEvent{timestamp: uint64(mono.Nano() - int64(delay))}}
+	if err := handler.Handle(event); err != nil {
+		t.Fatal(err)
+	}
+	if got := publisher.last(t).Timestamp; got.Sub(want).Abs() > time.Second {
+		t.Fatalf("converted capture time = %v, want near %v", got, want)
+	}
+
+	// A plain GetTimestamp() uint64 already carries Unix nanoseconds.
+	if err := handler.Handle(&mockTLSDataEvent{timestamp: uint64(want.UnixNano())}); err != nil {
+		t.Fatal(err)
+	}
+	if got := publisher.last(t).Timestamp; !got.Equal(want) {
+		t.Fatalf("Unix capture time = %v, want %v", got, want)
 	}
 }

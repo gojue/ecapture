@@ -22,6 +22,7 @@ import (
 
 	"github.com/gojue/ecapture/v2/internal/domain"
 	"github.com/gojue/ecapture/v2/internal/errors"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 const (
@@ -76,9 +77,9 @@ type TLSDataEvent struct {
 	Comm [TaskCommLen]byte `json:"comm"`
 }
 
-// GetTimestamp returns the event timestamp as time.Time
+// GetTimestamp returns the capture time as wall-clock time.
 func (e *TLSDataEvent) GetTimestamp() time.Time {
-	return time.Unix(0, int64(e.Timestamp))
+	return clock.MonoToWall(e.Timestamp)
 }
 
 // GetPID returns the process ID
@@ -178,8 +179,8 @@ func (e *TLSDataEvent) String() string {
 		direction = "write"
 	}
 
-	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d}",
-		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen)
+	return fmt.Sprintf("TLSDataEvent{Timestamp: %v, PID: %d, TID: %d, Comm: %s, Direction: %s, DataLen: %d}\n%s",
+		e.GetTimestamp(), e.PID, e.TID, e.GetComm(), direction, e.DataLen, e.GetData())
 }
 
 // StringHex implements domain.Event interface - returns a hexadecimal representation

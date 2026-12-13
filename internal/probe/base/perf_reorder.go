@@ -33,6 +33,9 @@ func (r *perfLagReorder) less(i, j int) bool {
 	return r.buf[i].mono < r.buf[j].mono
 }
 
+// pending returns the number of events currently held in the buffer.
+func (r *perfLagReorder) pending() int { return len(r.buf) }
+
 // flushAll emits the entire buffer in stable time order (e.g. on reader shutdown).
 func (r *perfLagReorder) flushAll() []domain.Event {
 	if len(r.buf) == 0 {

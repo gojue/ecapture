@@ -268,29 +268,40 @@ static int process_SSL_bio(void *ssl, int bio_offset, u32 *fd, u32 *bio_type) {
     return 0;
 }
 
+// OpenSSL 3.2+ also accepts QUIC objects, which share only the ssl_st header.
+#define SSL_TYPE_SSL_CONNECTION 0
+static __always_inline bool openssl_is_connection(const void *ssl) {
+#ifdef SSL_ST_TYPE
+    int type;
+    return openssl_probe_read_user(&type, sizeof(type), (const char *)ssl + SSL_ST_TYPE) == 0 &&
+           type == SSL_TYPE_SSL_CONNECTION;
+#else
+    return true;
+#endif
+}
+
 static __always_inline int probe_entry_SSL(struct pt_regs* ctx, void *map, int bio_offset) {
     if (!passes_filter(ctx)) {
         return 0;
     }
 
     void *ssl = openssl_untag_user_pointer((const void *)PT_REGS_PARM1(ctx));
-    u64 *ssl_ver_ptr;
     u64 ssl_version = 0;
-    int ret;
+    u32 fd = INVALID_FD;
+    u32 bio_type = DEFAULT_BIO_TYPE;
 
+    // Keep the I/O event even when connection metadata is unavailable.
+    if (openssl_is_connection(ssl)) {
 #ifndef SSL_SESSION_ST_SSL_VERSION
-    ssl_ver_ptr = (u64 *)((uintptr_t)ssl + SSL_ST_VERSION);
-    ret = openssl_probe_read_user(&ssl_version, sizeof(ssl_version), (void *)ssl_ver_ptr);
-    if (ret) {
-        debug_bpf_printk("(OPENSSL) bpf_probe_read ssl_ver_ptr failed, ret: %d\n", ret);
-    }
+        u64 *ssl_ver_ptr = (u64 *)((uintptr_t)ssl + SSL_ST_VERSION);
+        int ret = openssl_probe_read_user(&ssl_version, sizeof(ssl_version), (void *)ssl_ver_ptr);
+        if (ret) {
+            debug_bpf_printk("(OPENSSL) bpf_probe_read ssl_ver_ptr failed, ret: %d\n", ret);
+        }
 #endif
-
-    u32 fd = 0;
-    u32 bio_type = 0;
-    ret = process_SSL_bio(ssl, bio_offset, &fd, &bio_type);
-    if (ret == 0) {
-        debug_bpf_printk("openssl uprobe/SSL entry fd: %d, version: %d\n", fd, ssl_version);
+        if (process_SSL_bio(ssl, bio_offset, &fd, &bio_type) == 0) {
+            debug_bpf_printk("openssl uprobe/SSL entry fd: %d, version: %d\n", fd, ssl_version);
+        }
     }
 
     const char *buf = openssl_untag_user_pointer((const void *)PT_REGS_PARM2(ctx));
