@@ -15,17 +15,21 @@
 package openssl
 
 import (
+	"bytes"
 	"context"
+	"debug/elf"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
+	manager "github.com/gojue/ebpfmanager"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gojue/ecapture/v2/assets"
 	outputpipeline "github.com/gojue/ecapture/v2/internal/output"
 	"github.com/gojue/ecapture/v2/internal/probe/base"
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
@@ -82,28 +86,6 @@ func validateTwice(t *testing.T, cfg *Config) []byte {
 	return first
 }
 
-func TestGroupLibrariesByAsset(t *testing.T) {
-	groups := groupLibrariesByAsset([]LibraryInfo{
-		{Path: "/a/libssl.so.3", SslBpfFile: asset30},
-		{Path: "/b/libssl.so.1.1", SslBpfFile: asset111},
-		{Path: "/c/libssl.so.3", SslBpfFile: asset30},
-		{Path: "/d/libssl.so", SslBpfFile: ""},
-	})
-	require.Len(t, groups, 2)
-	require.Equal(t, asset30, groups[0].asset)
-	require.Equal(t, []string{"/a/libssl.so.3", "/c/libssl.so.3"}, libraryPaths(groups[0].libraries))
-	require.Equal(t, asset111, groups[1].asset)
-	require.Equal(t, []string{"/b/libssl.so.1.1"}, libraryPaths(groups[1].libraries))
-}
-
-func libraryPaths(libs []LibraryInfo) []string {
-	paths := make([]string, 0, len(libs))
-	for _, lib := range libs {
-		paths = append(paths, lib.Path)
-	}
-	return paths
-}
-
 // A single library given through the list keeps the historical config shape.
 func TestConfigValidateSingleLibraryKeepsLegacyShape(t *testing.T) {
 	root := t.TempDir()
@@ -146,55 +128,43 @@ func TestConfigValidateSingleLibraryKeepsLegacyShape(t *testing.T) {
 	require.Equal(t, asset111, cfg.SslBpfFile)
 }
 
+func libraryPaths(libs []LibraryInfo) []string {
+	paths := make([]string, 0, len(libs))
+	for _, lib := range libs {
+		paths = append(paths, lib.Path)
+	}
+	return paths
+}
+
 func TestConfigValidateMultipleLibraries(t *testing.T) {
 	root := t.TempDir()
 	system := buildLibraryFixture(t, filepath.Join(root, "system"), "libssl.so.3", fixtureOpenSSL30, false)
-	bundled := buildLibraryFixture(t, filepath.Join(root, "app"), "libssl.so.1.1", fixtureOpenSSL111, false)
-	sameAsset := buildLibraryFixture(t, filepath.Join(root, "other"), "libssl.so.3", fixtureOpenSSL30, false)
-	boring := buildLibraryFixture(t, filepath.Join(root, "boringssl"), "libssl.so", "", true)
+	bundled := buildLibraryFixture(t, filepath.Join(root, "app"), "libssl.so.3", fixtureOpenSSL30, false)
+	link := filepath.Join(root, "libssl-link.so.3")
+	require.NoError(t, os.Symlink(bundled, link))
 
 	cfg := newKeylogConfig(t)
 	cfg.OpensslPath = system
-	cfg.OpensslPaths = []string{bundled, system, sameAsset, boring}
+	cfg.OpensslPaths = []string{bundled, system, link}
 	validateTwice(t, cfg)
 
+	// The same file is attached once, whichever path names it.
 	require.Empty(t, cfg.OpensslPath)
-	require.Equal(t, []string{system, bundled, sameAsset, boring}, cfg.OpensslPaths)
+	require.Equal(t, []string{system, bundled}, cfg.OpensslPaths)
+	require.Equal(t, []string{system, bundled}, libraryPaths(cfg.Libraries))
 	require.True(t, cfg.IsSupportedVersion())
 	require.Empty(t, cfg.SslVersion)
-	require.Empty(t, cfg.SslBpfFile)
-	require.Len(t, cfg.Libraries, 4)
+	require.False(t, cfg.IsBoringSSL)
+	require.Nil(t, cfg.MasterHookFuncs)
 
-	byPath := map[string]LibraryInfo{}
+	// Every library resolves to the one object the probe loads.
+	require.Equal(t, asset30, cfg.GetBPFFileName())
 	for _, lib := range cfg.Libraries {
-		byPath[lib.Path] = lib
+		require.Equal(t, "openssl 3.0.2", lib.SslVersion)
+		require.Equal(t, asset30, lib.SslBpfFile)
+		require.False(t, lib.IsBoringSSL)
+		require.Equal(t, masterKeyHookFuncs, lib.MasterHookFuncs)
 	}
-	require.Equal(t, "openssl 3.0.2", byPath[system].SslVersion)
-	require.Equal(t, asset30, byPath[system].SslBpfFile)
-	require.Equal(t, "openssl 1.1.1w", byPath[bundled].SslVersion)
-	require.Equal(t, asset111, byPath[bundled].SslBpfFile)
-	require.Equal(t, asset30, byPath[sameAsset].SslBpfFile)
-	require.False(t, byPath[system].IsBoringSSL)
-
-	// Path-based BoringSSL detection and the ssl_log_secret lookup run per
-	// library, as they do for a single library.
-	require.True(t, byPath[boring].IsBoringSSL)
-	require.NotZero(t, byPath[boring].BoringSSLKeylogAddr)
-	require.Zero(t, byPath[system].BoringSSLKeylogAddr)
-
-	groups := groupLibrariesByAsset(cfg.libraries())
-	require.Equal(t, asset30, groups[0].asset)
-	require.Equal(t, []string{system, sameAsset}, libraryPaths(groups[0].libraries))
-	// The BoringSSL fixture has no version string, so it gets the platform
-	// default asset (OpenSSL 1.1.1 on Linux, a BoringSSL asset on Android).
-	var rest []string
-	for _, group := range groups[1:] {
-		for _, lib := range group.libraries {
-			require.Equal(t, group.asset, lib.SslBpfFile)
-			rest = append(rest, lib.Path)
-		}
-	}
-	require.ElementsMatch(t, []string{bundled, boring}, rest)
 
 	// A config replayed through its JSON form (HTTP config API) validates to
 	// the same result.
@@ -207,31 +177,51 @@ func TestConfigValidateMultipleLibraries(t *testing.T) {
 func TestConfigValidateMultipleLibrariesErrors(t *testing.T) {
 	root := t.TempDir()
 	system := buildLibraryFixture(t, filepath.Join(root, "system"), "libssl.so.3", fixtureOpenSSL30, false)
+	other := buildLibraryFixture(t, filepath.Join(root, "other"), "libssl.so.3", fixtureOpenSSL30, false)
 	bundled := buildLibraryFixture(t, filepath.Join(root, "app"), "libssl.so.1.1", fixtureOpenSSL111, false)
+	// The BoringSSL fixture has no version string, so on Linux it falls back
+	// to the default OpenSSL 1.1.1 object, the one bundled resolves to.
+	boring := buildLibraryFixture(t, filepath.Join(root, "boringssl"), "libssl.so", "", true)
 
-	t.Run("missing library", func(t *testing.T) {
-		cfg := newKeylogConfig(t)
-		cfg.OpensslPaths = []string{system, filepath.Join(root, "missing", "libssl.so.3")}
-		err := cfg.Validate()
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "openssl path not found")
-	})
-	t.Run("ssl_version with several libraries", func(t *testing.T) {
-		cfg := newKeylogConfig(t)
-		cfg.OpensslPaths = []string{system, bundled}
-		cfg.SslVersion = "openssl 3.0.2"
-		err := cfg.Validate()
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "--ssl_version")
-	})
+	for _, tc := range []struct {
+		name       string
+		paths      []string
+		sslVersion string
+		want       []string
+	}{
+		{"missing library", []string{system, filepath.Join(root, "missing", "libssl.so.3")}, "",
+			[]string{"openssl path not found"}},
+		{"ssl_version with several libraries", []string{system, other}, "openssl 3.0.2",
+			[]string{"--ssl_version"}},
+		{"different eBPF objects", []string{system, other, bundled}, "",
+			[]string{"different eBPF objects",
+				system + " (openssl 3.0.2) -> " + asset30,
+				other + " (openssl 3.0.2) -> " + asset30,
+				bundled + " (openssl 1.1.1w) -> " + asset111}},
+		{"BoringSSL on a default OpenSSL object", []string{bundled, boring}, "",
+			[]string{boring + " is detected as BoringSSL", "OpenSSL eBPF object " + asset111}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newKeylogConfig(t)
+			cfg.OpensslPaths = tc.paths
+			cfg.SslVersion = tc.sslVersion
+			err := cfg.Validate()
+			require.Error(t, err)
+			for _, want := range tc.want {
+				require.Contains(t, err.Error(), want)
+			}
+			// A rejected set leaves no detection result to start from.
+			require.Nil(t, cfg.Libraries)
+			require.Empty(t, cfg.SslBpfFile)
+		})
+	}
 }
 
-// Packet capture accepts several libraries: one TC capture serves the master
-// secrets of all of them.
+// Text, pcapng-based text and native pcapng accept several libraries.
 func TestConfigValidateMultipleLibrariesPacketCapture(t *testing.T) {
 	root := t.TempDir()
 	system := buildLibraryFixture(t, filepath.Join(root, "system"), "libssl.so.3", fixtureOpenSSL30, false)
-	bundled := buildLibraryFixture(t, filepath.Join(root, "app"), "libssl.so.1.1", fixtureOpenSSL111, false)
+	bundled := buildLibraryFixture(t, filepath.Join(root, "app"), "libssl.so.3", fixtureOpenSSL30, false)
 	for _, tc := range []struct{ name, mode, source string }{
 		{"pcapng mode", handlers.ModePcapng, ""},
 		{"text with pcapng source", handlers.ModeText, handlers.TextSourcePcapng},
@@ -265,56 +255,28 @@ func newSetupProbe(t *testing.T, cfg *Config) *Probe {
 	return probe
 }
 
-type managerLayout struct {
-	asset    string
-	packets  bool
-	maps     []string
-	probes   []string // "<UID>|<EbpfFuncName>|<attach target>"
-	binaries []string
-}
-
-func layoutOf(probe *Probe) []managerLayout {
-	var layouts []managerLayout
-	for _, lm := range probe.managers {
-		layout := managerLayout{asset: lm.asset, packets: lm.capturesPackets}
-		binaries := map[string]bool{}
-		for _, m := range lm.mgr.Maps {
-			layout.maps = append(layout.maps, m.Name)
-		}
-		for _, p := range lm.mgr.Probes {
-			target := p.AttachToFuncName
-			if p.Ifname != "" {
-				target = p.Ifname
-			}
-			layout.probes = append(layout.probes, p.UID+"|"+p.EbpfFuncName+"|"+target)
-			if p.BinaryPath != "" {
-				binaries[p.BinaryPath] = true
-			}
-		}
-		for binary := range binaries {
-			layout.binaries = append(layout.binaries, binary)
-		}
-		sort.Strings(layout.maps)
-		sort.Strings(layout.probes)
-		sort.Strings(layout.binaries)
-		layouts = append(layouts, layout)
+// probeLayout lists the maps of a manager and its probes as
+// "<UID>|<EbpfFuncName>|<attach target>|<binary>", in manager order.
+func probeLayout(mgr *manager.Manager) (maps, probes []string) {
+	for _, m := range mgr.Maps {
+		maps = append(maps, m.Name)
 	}
-	return layouts
-}
-
-func requireUniqueProbeIDs(t *testing.T, probe *Probe) {
-	t.Helper()
-	for _, lm := range probe.managers {
-		seen := map[string]bool{}
-		for _, p := range lm.mgr.Probes {
-			id := p.UID + "|" + p.EbpfFuncName
-			require.False(t, seen[id], "duplicate probe identity %s in manager %s", id, lm.asset)
-			seen[id] = true
+	for _, p := range mgr.Probes {
+		target := p.AttachToFuncName
+		if p.Ifname != "" {
+			target = p.Ifname
 		}
+		probes = append(probes, p.UID+"|"+p.EbpfFuncName+"|"+target+"|"+p.BinaryPath)
 	}
+	return maps, probes
 }
 
-func multiLibraryConfig(mode, source string, t *testing.T) *Config {
+const (
+	setupSystemPath  = "/sys/libssl.so.3"
+	setupBundledPath = "/app/libssl.so.3"
+)
+
+func setupConfig(mode, source string, t *testing.T) *Config {
 	cfg := NewConfig()
 	cfg.CaptureMode, cfg.TextSource, cfg.Ifname = mode, source, "lo"
 	cfg.KeylogFile = filepath.Join(t.TempDir(), "capture.keys")
@@ -323,156 +285,202 @@ func multiLibraryConfig(mode, source string, t *testing.T) *Config {
 	if mode == handlers.ModePcapng {
 		cfg.EventCollectorAddr = cfg.PcapFile
 	}
-	cfg.OpensslPaths = []string{"/sys/libssl.so.3", "/app/libssl.so.1.1", "/other/libssl.so.3"}
-	cfg.Libraries = []LibraryInfo{
-		{Path: "/sys/libssl.so.3", SslVersion: "openssl 3.0.2", SslBpfFile: asset30, MasterHookFuncs: masterKeyHookFuncs},
-		{Path: "/app/libssl.so.1.1", SslVersion: "openssl 1.1.1w", SslBpfFile: asset111, MasterHookFuncs: masterKeyHookFuncs},
-		{Path: "/other/libssl.so.3", SslVersion: "openssl 3.0.2", SslBpfFile: asset30, MasterHookFuncs: masterKeyHookFuncs},
+	cfg.OpensslPath, cfg.SslVersion, cfg.SslBpfFile = setupSystemPath, "openssl 3.0.2", asset30
+	cfg.MasterHookFuncs = masterKeyHookFuncs
+	return cfg
+}
+
+func multiLibraryConfig(mode, source string, t *testing.T) *Config {
+	cfg := setupConfig(mode, source, t)
+	cfg.OpensslPath, cfg.SslVersion, cfg.MasterHookFuncs = "", "", nil
+	cfg.OpensslPaths = []string{setupSystemPath, setupBundledPath}
+	for _, path := range cfg.OpensslPaths {
+		cfg.Libraries = append(cfg.Libraries, LibraryInfo{
+			Path: path, SslVersion: "openssl 3.0.2", SslBpfFile: asset30, MasterHookFuncs: masterKeyHookFuncs,
+		})
 	}
 	return cfg
 }
 
+var setupModes = []struct{ name, mode, source string }{
+	{"text hook", handlers.ModeText, handlers.TextSourceHook},
+	{"keylog", handlers.ModeKeylog, ""},
+	{"pcapng", handlers.ModePcapng, ""},
+	{"text pcapng source", handlers.ModeText, handlers.TextSourcePcapng},
+}
+
+// Several libraries share the single manager of the probe: every library gets
+// the probes a single library gets, and everything that does not belong to a
+// library (maps, connection tracking, packet capture) is set up exactly as
+// for one library.
 func TestSetupManagerMultipleLibraries(t *testing.T) {
-	for _, tc := range []struct {
-		name, mode, source string
-		shared             []string // maps or probes only the first manager carries
-	}{
-		{"text hook", handlers.ModeText, handlers.TextSourceHook, []string{"connect_events", "kprobe_sys_connect|probe_connect|__sys_connect"}},
-		{"keylog", handlers.ModeKeylog, "", nil},
-		{"pcapng", handlers.ModePcapng, "", []string{"skb_events", "network_map", "|" + base.TcFuncNameIngress + "|lo", "|tcp_sendmsg|tcp_sendmsg"}},
-		{"text pcapng source", handlers.ModeText, handlers.TextSourcePcapng, []string{"skb_events", "|" + base.TcFuncNameEgress + "|lo"}},
-	} {
+	for _, tc := range setupModes {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := multiLibraryConfig(tc.mode, tc.source, t)
-			probe := newSetupProbe(t, cfg)
-			groups := groupLibrariesByAsset(cfg.libraries())
-			require.NoError(t, probe.setupManager(groups))
-			requireUniqueProbeIDs(t, probe)
+			single := newSetupProbe(t, setupConfig(tc.mode, tc.source, t))
+			require.NoError(t, single.setupManager())
+			singleMaps, singleProbes := probeLayout(single.bpfManager)
 
-			layouts := layoutOf(probe)
-			require.Len(t, layouts, 2, "one manager per asset")
-			require.Equal(t, asset30, layouts[0].asset)
-			require.Equal(t, []string{"/other/libssl.so.3", "/sys/libssl.so.3"}, layouts[0].binaries)
-			require.Equal(t, asset111, layouts[1].asset)
-			require.Equal(t, []string{"/app/libssl.so.1.1"}, layouts[1].binaries)
+			probe := newSetupProbe(t, multiLibraryConfig(tc.mode, tc.source, t))
+			require.NoError(t, probe.setupManager())
+			maps, probes := probeLayout(probe.bpfManager)
+			require.Equal(t, singleMaps, maps)
 
-			packets := tc.mode == handlers.ModePcapng || tc.source == handlers.TextSourcePcapng
-			require.Equal(t, packets, layouts[0].packets)
-			require.False(t, layouts[1].packets)
-			for _, item := range tc.shared {
-				require.True(t, containsItem(layouts[0], item), "first manager lacks %s", item)
-				require.False(t, containsItem(layouts[1], item), "second manager carries %s", item)
+			// The manager identifies a probe by UID and program name.
+			seen := map[string]bool{}
+			for _, p := range probe.bpfManager.Probes {
+				id := p.UID + "|" + p.EbpfFuncName
+				require.False(t, seen[id], "duplicate probe identity %s", id)
+				seen[id] = true
 			}
 
-			// Each manager reads its own event map; all of them share the
-			// decoders, and so the handlers, registered once.
-			eventMap := "mastersecret_events"
-			if tc.source == handlers.TextSourceHook {
-				eventMap = "tls_events"
+			var first, second, shared, singleShared, singleLibrary []string
+			for _, p := range singleProbes {
+				if strings.HasSuffix(p, "|"+setupSystemPath) {
+					singleLibrary = append(singleLibrary, p)
+				} else {
+					singleShared = append(singleShared, p)
+				}
 			}
-			for _, layout := range layouts {
-				require.Contains(t, layout.maps, eventMap)
+			for _, p := range probes {
+				switch {
+				case strings.HasSuffix(p, "|"+setupSystemPath):
+					first = append(first, p)
+				case strings.HasSuffix(p, "|"+setupBundledPath):
+					// Reduce the probe to the form it has for the first library.
+					fields := strings.Split(strings.TrimSuffix(p, setupBundledPath)+setupSystemPath, "|")
+					fields[0] = strings.TrimSuffix(fields[0], "_lib1")
+					if fields[0] == fields[1] {
+						fields[0] = ""
+					}
+					second = append(second, strings.Join(fields, "|"))
+				default:
+					shared = append(shared, p)
+				}
 			}
-			require.Contains(t, probe.mapNameToDecoder, eventMap)
+			require.NotEmpty(t, singleLibrary)
+			require.Equal(t, singleLibrary, first, "first library differs from a single library")
+			require.Equal(t, singleLibrary, second, "second library lacks probes of a single library")
+			require.ElementsMatch(t, singleShared, shared, "library-independent probes are not attached exactly once")
 		})
 	}
 }
 
-func containsItem(layout managerLayout, item string) bool {
-	for _, m := range layout.maps {
-		if m == item {
-			return true
-		}
-	}
-	for _, p := range layout.probes {
-		// "|func|target" matches that probe under any UID.
-		if p == item || strings.HasPrefix(item, "|") && strings.HasSuffix(p, item) {
-			return true
-		}
-	}
-	return false
-}
-
-// A single library keeps the historical one-manager layout and probe UIDs.
+// A single library keeps the historical layout, probe order and probe UIDs.
 func TestSetupManagerSingleLibraryLayout(t *testing.T) {
-	const path = "/usr/lib/libssl.so.3"
+	const path = setupSystemPath
 	connect := []string{
-		"kprobe_inet_accept|probe_inet_accept|inet_accept",
-		"kprobe_sys_accept4|probe_connect|__sys_accept4",
-		"kprobe_sys_connect|probe_connect|__sys_connect",
-		"kprobe_sys_inet_stream_connect|probe_inet_stream_connect|inet_stream_connect",
-		"kprobe_tcp_v4_destroy_sock|probe_tcp_v4_destroy_sock|tcp_v4_destroy_sock",
-		"kretprobe_sys_accept4|retprobe_accept4|__sys_accept4",
-		"kretprobe_sys_connect|retprobe_connect|__sys_connect",
+		"kprobe_sys_connect|probe_connect|__sys_connect|",
+		"kprobe_sys_inet_stream_connect|probe_inet_stream_connect|inet_stream_connect|",
+		"kretprobe_sys_connect|retprobe_connect|__sys_connect|",
+		"kprobe_sys_accept4|probe_connect|__sys_accept4|",
+		"kprobe_inet_accept|probe_inet_accept|inet_accept|",
+		"kretprobe_sys_accept4|retprobe_accept4|__sys_accept4|",
+		"kprobe_tcp_v4_destroy_sock|probe_tcp_v4_destroy_sock|tcp_v4_destroy_sock|",
 	}
-	text := []string{
-		"|probe_entry_SSL_read|SSL_read",
-		"|probe_entry_SSL_write|SSL_write",
-		"|probe_ret_SSL_read|SSL_read",
-		"|probe_ret_SSL_write|SSL_write",
-		"uprobe_ssl_set_fd|probe_SSL_set_fd|SSL_set_fd",
-		"uprobe_ssl_set_rfd|probe_SSL_set_fd|SSL_set_rfd",
-		"uprobe_ssl_set_wfd|probe_SSL_set_fd|SSL_set_wfd",
+	data := []string{
+		"|probe_entry_SSL_write|SSL_write|" + path,
+		"|probe_ret_SSL_write|SSL_write|" + path,
+		"|probe_entry_SSL_read|SSL_read|" + path,
+		"|probe_ret_SSL_read|SSL_read|" + path,
+	}
+	setFd := []string{
+		"uprobe_ssl_set_fd|probe_SSL_set_fd|SSL_set_fd|" + path,
+		"uprobe_ssl_set_rfd|probe_SSL_set_fd|SSL_set_rfd|" + path,
+		"uprobe_ssl_set_wfd|probe_SSL_set_fd|SSL_set_wfd|" + path,
 	}
 	var masterKey []string
 	for _, fn := range masterKeyHookFuncs {
-		masterKey = append(masterKey, "uprobe_smk_"+fn+"|probe_ssl_master_key|"+fn)
+		masterKey = append(masterKey, "uprobe_smk_"+fn+"|probe_ssl_master_key|"+fn+"|"+path)
 	}
 	packet := []string{
-		"|" + base.TcFuncNameEgress + "|lo",
-		"|" + base.TcFuncNameIngress + "|lo",
-		"|tcp_sendmsg|tcp_sendmsg",
-		"|trace_udp_send_skb|udp_send_skb",
-		"|trace_udp_v6_send_skb|udp_v6_send_skb",
-		"|udp_sendmsg|udp_sendmsg",
+		"|" + base.TcFuncNameIngress + "|lo|",
+		"|" + base.TcFuncNameEgress + "|lo|",
+		"|tcp_sendmsg|tcp_sendmsg|",
+		"|udp_sendmsg|udp_sendmsg|",
+		"|trace_udp_send_skb|udp_send_skb|",
+		"|trace_udp_v6_send_skb|udp_v6_send_skb|",
 	}
-	sorted := func(parts ...[]string) []string {
-		var all []string
-		for _, part := range parts {
-			all = append(all, part...)
-		}
-		sort.Strings(all)
-		return all
-	}
+	packetMaps := []string{"mastersecret_events", "skb_events", "skb_data_buffer_heap", "network_map"}
 	for _, tc := range []struct {
 		name, mode, source string
-		maps, probes       []string
+		maps               []string
+		probes             [][]string
 	}{
 		{"text hook", handlers.ModeText, handlers.TextSourceHook,
-			[]string{"connect_events", "tls_events"}, sorted(text, connect)},
+			[]string{"tls_events", "connect_events"}, [][]string{data, connect, setFd}},
 		{"keylog", handlers.ModeKeylog, "",
-			[]string{"mastersecret_events"}, sorted(masterKey)},
-		{"pcapng", handlers.ModePcapng, "",
-			[]string{"mastersecret_events", "network_map", "skb_data_buffer_heap", "skb_events"}, sorted(packet, masterKey)},
+			[]string{"mastersecret_events"}, [][]string{masterKey}},
+		{"pcapng", handlers.ModePcapng, "", packetMaps, [][]string{packet, masterKey}},
+		{"text pcapng source", handlers.ModeText, handlers.TextSourcePcapng, packetMaps, [][]string{packet, masterKey}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := multiLibraryConfig(tc.mode, tc.source, t)
-			cfg.OpensslPaths, cfg.Libraries = nil, nil
-			cfg.OpensslPath, cfg.SslVersion, cfg.SslBpfFile = path, "openssl 3.0.2", asset30
-			cfg.MasterHookFuncs = masterKeyHookFuncs
-			probe := newSetupProbe(t, cfg)
-			require.NoError(t, probe.setupManager(groupLibrariesByAsset(cfg.libraries())))
-			layouts := layoutOf(probe)
-			require.Len(t, layouts, 1)
-			require.Equal(t, asset30, layouts[0].asset)
-			require.Equal(t, tc.maps, layouts[0].maps)
-			require.Equal(t, tc.probes, layouts[0].probes)
-			require.Equal(t, []string{path}, layouts[0].binaries)
+			probe := newSetupProbe(t, setupConfig(tc.mode, tc.source, t))
+			require.NoError(t, probe.setupManager())
+			maps, probes := probeLayout(probe.bpfManager)
+			require.Equal(t, tc.maps, maps)
+			require.Equal(t, slices.Concat(tc.probes...), probes)
 		})
 	}
 }
 
-// Close stops only the managers Start tried to initialize, so a failure on a
-// later library does not trip over managers that never loaded.
-func TestProbe_CloseSkipsManagersNeverInitialized(t *testing.T) {
+// Two BoringSSL libraries that share an object keep their own ssl_log_secret
+// address; one without it falls back to SSL_do_handshake and adds its map once.
+func TestSetupManagerBoringSSLLibraries(t *testing.T) {
+	const object = "boringssl_a_14_kern.o"
 	cfg := multiLibraryConfig(handlers.ModeKeylog, "", t)
-	probe := newSetupProbe(t, cfg)
-	require.NoError(t, probe.setupManager(groupLibrariesByAsset(cfg.libraries())))
-	require.Len(t, probe.managers, 2)
-	for _, lm := range probe.managers {
-		require.False(t, lm.initAttempted)
+	cfg.SslBpfFile = object
+	for i := range cfg.Libraries {
+		cfg.Libraries[i].IsBoringSSL = true
+		cfg.Libraries[i].SslBpfFile = object
+		cfg.Libraries[i].MasterHookFuncs = []string{MasterKeyHookFuncBoringSSL}
 	}
-	for i := 0; i < 2; i++ {
-		require.NoError(t, probe.Close())
+	cfg.Libraries[0].BoringSSLKeylogAddr = 0x1000
+	cfg.Libraries = append(cfg.Libraries, cfg.Libraries[1], cfg.Libraries[1])
+	cfg.Libraries[1].BoringSSLKeylogAddr = 0x2000
+	cfg.Libraries[2].Path, cfg.Libraries[3].Path = "/c/libssl.so", "/d/libssl.so"
+
+	probe := newSetupProbe(t, cfg)
+	require.NoError(t, probe.setupManager())
+	maps, probes := probeLayout(probe.bpfManager)
+	require.Equal(t, []string{"mastersecret_events", "bssl_do_handshake_map"}, maps)
+	require.Equal(t, []string{
+		"uprobe_bssl_keylog|uprobe_bssl_keylog|ssl_log_secret|" + setupSystemPath,
+		"uprobe_bssl_keylog_lib1|uprobe_bssl_keylog|ssl_log_secret|" + setupBundledPath,
+		"uprobe_bssl_hs_SSL_do_handshake_lib2|uprobe_bssl_do_handshake|SSL_do_handshake|/c/libssl.so",
+		"uretprobe_bssl_hs_SSL_do_handshake_lib2|uretprobe_bssl_do_handshake|SSL_do_handshake|/c/libssl.so",
+		"uprobe_bssl_hs_SSL_do_handshake_lib3|uprobe_bssl_do_handshake|SSL_do_handshake|/d/libssl.so",
+		"uretprobe_bssl_hs_SSL_do_handshake_lib3|uretprobe_bssl_do_handshake|SSL_do_handshake|/d/libssl.so",
+	}, probes)
+	require.Equal(t, uint64(0x1000), probe.bpfManager.Probes[0].UAddress)
+	require.Equal(t, uint64(0x2000), probe.bpfManager.Probes[1].UAddress)
+}
+
+// Validation tells a BoringSSL object from an OpenSSL one by its name. Check
+// that against the programs the generated objects really contain.
+func TestOnlyBoringSSLObjectsHaveBoringSSLPrograms(t *testing.T) {
+	checked := 0
+	for _, name := range assets.AssetNames() {
+		file := filepath.Base(name)
+		if !strings.HasPrefix(file, "openssl_") && !strings.HasPrefix(file, "boringssl_") {
+			continue
+		}
+		bytecode, err := assets.Asset(name)
+		require.NoError(t, err)
+		object, err := elf.NewFile(bytes.NewReader(bytecode))
+		require.NoError(t, err, name)
+		symbols, err := object.Symbols()
+		require.NoError(t, err, name)
+		programs := map[string]bool{}
+		for _, symbol := range symbols {
+			programs[symbol.Name] = true
+		}
+		boring := strings.Contains(file, "boringssl")
+		for _, program := range []string{"uprobe_bssl_keylog", "uprobe_bssl_do_handshake", "uretprobe_bssl_do_handshake"} {
+			require.Equal(t, boring, programs[program], "%s: program %s", name, program)
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Skip("requires generated bytecode and the ebpfassets build tag")
 	}
 }

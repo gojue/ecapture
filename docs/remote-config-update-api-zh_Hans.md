@@ -73,8 +73,8 @@ text 模式使用 `pcapng` 数据源时，两种文件均可选。
 `text_source: "pcapng"`。自动网卡优先可用默认路由 Ethernet 接口，再按流量计数或 up 接口
 选择；启动日志说明结果，可通过 `ifname` 指定。明文 hook 逐步弃用期间仍保留 `text_source: "hook"`。
 
-`opensslpaths` 是 `opensslpath` 的列表形式（对应可重复的 `--libssl` 参数）。两者会合并并去重；
-配置多个库时每个库单独识别版本，因此必须省略 `sslversion`。
+`opensslpaths` 是 `opensslpath` 的列表形式（对应可重复的 `--libssl` 参数）。两者会合并并按文件身份去重；
+配置多个库时每个库单独识别版本，因此必须省略 `sslversion`，且所有库必须解析到同一个 eBPF 对象，否则更新会被拒绝。
 
 ## 示例
 

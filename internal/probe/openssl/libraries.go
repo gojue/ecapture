@@ -17,6 +17,7 @@ package openssl
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 // LibraryInfo describes one detected OpenSSL/BoringSSL library. Validate
@@ -32,33 +33,6 @@ type LibraryInfo struct {
 	MasterHookFuncs     []string `json:"masterhookfuncs"`
 
 	boringSSLKeylogErr string // Detection error retained for fallback diagnostics
-}
-
-// libraryGroup bundles the libraries that share one eBPF asset. Each group is
-// served by one eBPF manager.
-type libraryGroup struct {
-	asset     string
-	libraries []LibraryInfo
-}
-
-// groupLibrariesByAsset groups libraries by eBPF asset, preserving the order
-// in which each asset first appears.
-func groupLibrariesByAsset(libs []LibraryInfo) []libraryGroup {
-	groups := make([]libraryGroup, 0, len(libs))
-	index := make(map[string]int, len(libs))
-	for _, lib := range libs {
-		if lib.SslBpfFile == "" {
-			continue
-		}
-		i, ok := index[lib.SslBpfFile]
-		if !ok {
-			index[lib.SslBpfFile] = len(groups)
-			groups = append(groups, libraryGroup{asset: lib.SslBpfFile, libraries: []LibraryInfo{lib}})
-			continue
-		}
-		groups[i].libraries = append(groups[i].libraries, lib)
-	}
-	return groups
 }
 
 // requestedLibraryPaths merges OpensslPath and OpensslPaths (in that order)
@@ -103,8 +77,9 @@ func (c *Config) requestedLibraryPaths() ([]string, error) {
 	return unique, nil
 }
 
-// detectLibraries detects every library of a multi-library configuration.
-// The legacy single-library detection fields stay empty: each library
+// detectLibraries detects every library of a multi-library configuration and
+// requires them to share one eBPF object. SslBpfFile names that object; the
+// other single-library detection fields stay empty, because each library
 // carries its own result in Libraries.
 func (c *Config) detectLibraries(paths []string) error {
 	if c.SslVersion != "" {
@@ -118,10 +93,13 @@ func (c *Config) detectLibraries(paths []string) error {
 		}
 		libraries = append(libraries, lib)
 	}
+	if err := checkLibrariesShareObject(libraries); err != nil {
+		return err
+	}
 	c.OpensslPath = ""
 	c.OpensslPaths = paths
 	c.Libraries = libraries
-	c.SslBpfFile = ""
+	c.SslBpfFile = libraries[0].SslBpfFile
 	c.IsBoringSSL = false
 	c.BoringSSLKeylogAddr = 0
 	c.MasterHookFuncs = nil
@@ -155,6 +133,29 @@ func (c *Config) detectLibrary(path string) (LibraryInfo, error) {
 		IsBoringSSL:     d.IsBoringSSL,
 		MasterHookFuncs: d.MasterHookFuncs,
 	}, nil
+}
+
+// checkLibrariesShareObject rejects a set of libraries that one eBPF object
+// and one manager cannot serve.
+func checkLibrariesShareObject(libs []LibraryInfo) error {
+	shared := true
+	for _, lib := range libs {
+		// A library detected as BoringSSL by its path, but whose version is
+		// unknown, falls back to a default OpenSSL object. That object has
+		// none of the BoringSSL master secret programs the probe would attach.
+		if lib.IsBoringSSL && !strings.Contains(lib.SslBpfFile, "boringssl") {
+			return fmt.Errorf("%s is detected as BoringSSL but resolves to the OpenSSL eBPF object %s, which has no BoringSSL program; capture it alone and select its version with --ssl_version", lib.Path, lib.SslBpfFile)
+		}
+		shared = shared && lib.SslBpfFile == libs[0].SslBpfFile
+	}
+	if shared {
+		return nil
+	}
+	resolved := make([]string, 0, len(libs))
+	for _, lib := range libs {
+		resolved = append(resolved, fmt.Sprintf("%s (%s) -> %s", lib.Path, lib.SslVersion, lib.SslBpfFile))
+	}
+	return fmt.Errorf("the --libssl libraries resolve to different eBPF objects and cannot be captured in one run: %s; select libraries that share one object, or run one capture per object", strings.Join(resolved, ", "))
 }
 
 // resolveBoringSSLKeylogAddrs resolves BoringSSL's internal ssl_log_secret

@@ -51,7 +51,7 @@ type Config struct {
 	// the result. A single resulting path is moved to OpensslPath, so a
 	// one-library configuration keeps its historical shape; several paths
 	// stay here, OpensslPath is cleared and each library is detected into
-	// Libraries.
+	// Libraries. Several libraries must resolve to the same eBPF object.
 	OpensslPaths []string `json:"opensslpaths,omitempty"`
 
 	// Libraries holds one detection result per library when several are

@@ -131,7 +131,7 @@ You can use `ecapture -h` to view the full list of subcommands.
 
 ### OpenSSL module
 
-eCapture searches standard library paths for `libssl`. Use `--libssl` to select a specific library, and repeat it to capture several libraries in one run, for example the system `libssl.so.3` and a copy bundled with an application. Each library is detected separately, so `--ssl_version` cannot be combined with several `--libssl` values.
+eCapture searches standard library paths for `libssl`. Use `--libssl` to select a specific library, and repeat it to capture several libraries in one run, for example the system `libssl.so.3` and a copy of the same release bundled with an application. The libraries share one packet capture and one output. Each library is detected separately and all of them must resolve to the same eBPF object, that is, be releases with the same structure layout; other combinations are rejected at startup with the object each library resolves to, and need one eCapture process per object. `--ssl_version` cannot be combined with several `--libssl` values.
 
 If the target program is statically linked, you can set the program path directly as the value of the `--libssl` flag.
 

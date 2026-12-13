@@ -85,8 +85,9 @@ interface; startup logs identify it. Set `ifname` explicitly to override.
 `text_source: "hook"` remains available during plaintext-hook deprecation.
 
 `opensslpaths` is the list form of `opensslpath` (the repeatable `--libssl`
-flag). Both are merged and deduplicated; with several libraries each one is
-detected separately, so `sslversion` must be omitted.
+flag). Both are merged and deduplicated by file identity; with several libraries
+each one is detected separately, so `sslversion` must be omitted, and all of
+them must resolve to the same eBPF object or the update is rejected.
 
 ## Examples
 
