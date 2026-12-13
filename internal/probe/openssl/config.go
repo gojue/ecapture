@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -335,7 +336,9 @@ func (c *Config) getSslBpfFile(soPath, sslVersion string) error {
 		}
 
 		if len(c.MasterHookFuncs) == 0 {
-			c.MasterHookFuncs = masterKeyHookFuncs
+			// Copy the defaults: the OpenSSL 1.0.x adjustment below edits the
+			// list in place and must not reach other configurations.
+			c.MasterHookFuncs = slices.Clone(masterKeyHookFuncs)
 		}
 		// TODO detect sslVersion less then 1.1.0 ,  ref # https://github.com/gojue/ecapture/issues/518
 		tmpSslVer := c.SslVersion

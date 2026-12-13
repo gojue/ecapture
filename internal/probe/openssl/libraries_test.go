@@ -38,8 +38,10 @@ import (
 const (
 	fixtureOpenSSL30  = "OpenSSL 3.0.2 15 Mar 2022"
 	fixtureOpenSSL111 = "OpenSSL 1.1.1w 11 Sep 2023"
+	fixtureOpenSSL102 = "OpenSSL 1.0.2u 20 Dec 2019"
 	asset30           = "openssl_3_0_0_kern.o"
 	asset111          = "openssl_1_1_1j_kern.o"
+	asset102          = "openssl_1_0_2a_kern.o"
 )
 
 // buildLibraryFixture compiles a shared library at dir/name whose .rodata
@@ -236,6 +238,50 @@ func TestConfigValidateMultipleLibrariesPacketCapture(t *testing.T) {
 			require.Len(t, cfg.Libraries, 2)
 		})
 	}
+}
+
+// OpenSSL 1.0.x has no SSL_in_before, so its hook list uses SSL_state. That
+// adjustment must stay with the library it was made for.
+func TestMasterHookFuncsAreNotShared(t *testing.T) {
+	root := t.TempDir()
+	legacyA := buildLibraryFixture(t, filepath.Join(root, "a"), "libssl.so.1.0.0", fixtureOpenSSL102, false)
+	legacyB := buildLibraryFixture(t, filepath.Join(root, "b"), "libssl.so.1.0.0", fixtureOpenSSL102, false)
+	modern := buildLibraryFixture(t, filepath.Join(root, "modern"), "libssl.so.3", fixtureOpenSSL30, false)
+	defaults := slices.Clone(masterKeyHookFuncs)
+	require.Contains(t, defaults, MasterKeyHookFuncSSLBefore)
+	require.NotContains(t, defaults, MasterKeyHookFuncSSLState)
+
+	// Single library.
+	single := newKeylogConfig(t)
+	single.OpensslPath = legacyA
+	require.NoError(t, single.Validate())
+	require.Equal(t, asset102, single.SslBpfFile)
+	require.Contains(t, single.MasterHookFuncs, MasterKeyHookFuncSSLState)
+	require.NotContains(t, single.MasterHookFuncs, MasterKeyHookFuncSSLBefore)
+	require.Equal(t, defaults, masterKeyHookFuncs, "an OpenSSL 1.0.x library changed the default hook list")
+
+	// Several libraries: each owns its list.
+	several := newKeylogConfig(t)
+	several.OpensslPaths = []string{legacyA, legacyB}
+	require.NoError(t, several.Validate())
+	require.Len(t, several.Libraries, 2)
+	for _, lib := range several.Libraries {
+		require.Contains(t, lib.MasterHookFuncs, MasterKeyHookFuncSSLState)
+		require.NotContains(t, lib.MasterHookFuncs, MasterKeyHookFuncSSLBefore)
+	}
+	want := slices.Clone(several.Libraries[1].MasterHookFuncs)
+	several.Libraries[0].MasterHookFuncs[0] = "edited"
+	require.Equal(t, want, several.Libraries[1].MasterHookFuncs, "libraries share one hook list")
+	require.Equal(t, defaults, masterKeyHookFuncs, "an OpenSSL 1.0.x library changed the default hook list")
+
+	// A library detected after the 1.0.x ones still gets the default hooks.
+	after := newKeylogConfig(t)
+	after.OpensslPath = modern
+	require.NoError(t, after.Validate())
+	require.Equal(t, defaults, after.MasterHookFuncs)
+	lib, err := after.detectLibrary(modern)
+	require.NoError(t, err)
+	require.Equal(t, defaults, lib.MasterHookFuncs)
 }
 
 // newSetupProbe returns a probe ready for setupManager, without loading any

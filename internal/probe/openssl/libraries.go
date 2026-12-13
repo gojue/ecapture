@@ -17,6 +17,7 @@ package openssl
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -131,7 +132,7 @@ func (c *Config) detectLibrary(path string) (LibraryInfo, error) {
 		SslVersion:      d.SslVersion,
 		SslBpfFile:      d.SslBpfFile,
 		IsBoringSSL:     d.IsBoringSSL,
-		MasterHookFuncs: d.MasterHookFuncs,
+		MasterHookFuncs: slices.Clone(d.MasterHookFuncs),
 	}, nil
 }
 
