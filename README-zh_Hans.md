@@ -178,6 +178,11 @@ sudo ecapture gnutls -m text --text-source=pcapng --gnutls /path/to/libgnutls.so
 
 DSB 密钥块即使晚于握手和数据包写入，也会被 SDK 用于回放解密。HTTP/3 over
 QUIC v1/v2 已有 GoTLS 测试用例；实际支持取决于对应 TLS 后端能否提供所需密钥。
+
+对于已运行的 OpenSSL 原生 QUIC 服务端，在承载其 UDP 流量的网卡上运行
+`ecapture tls --model text --text-source pcapng -i <interface>`。在 OpenSSL 3.5.5 的 QUIC v1 多流测试中，
+每条新连接的两条流均输出了请求和响应。单次交互场景的限制见 [Keylog 模式](#keylog-模式)。
+
 以下选项均要求 text 模式和 pcapng 数据源：
 
 | 参数 | 输出或选择范围 |
@@ -242,7 +247,7 @@ sudo ecapture tls -m pcap -i eth0 --pcapfile=ecapture.pcapng tcp port 443
 
 你可以通过 `-m keylog` 或 `-m key` 参数指定密钥导出模式，并配合 `--keylogfile` 参数使用，`--keylogfile` 必须显式指定本地原生文件，不再提供默认文件名。
 
-捕获到的 OpenSSL TLS `Master Secret` 信息会保存到 `--keylogfile` 中。你也可以同时开启 `tcpdump` 抓包，然后使用 Wireshark 打开对应 pcap 文件，并设置 `Master Secret` 路径，即可解密并查看明文数据包。
+NSS 格式的密钥文件保存 TLS 1.2 主密钥或 TLS 1.3 流量密钥。在 OpenSSL 3.5.5 原生 QUIC v1 的多流 HTTP/3 测试中，该文件可解密新连接上的双向数据。在只进行一次请求和响应的 QUIC 服务端测试中，文件包含双向握手密钥，但缺少客户端首代应用流量密钥，无法完整解密应用数据。
 
 ```shell
 sudo ecapture tls -m keylog --keylogfile=openssl_keylog.log

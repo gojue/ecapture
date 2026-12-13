@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/gopacket"
@@ -518,6 +519,85 @@ func TestSessionStopsOnFirstFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSubscriptionReordersAcrossBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var output bytes.Buffer
+		s, err := NewSubscriptionSession(writers.NewIOWriterAdapter(&output, "memory"), 65535, "lo", "", lger.New(io.Discard, false), 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		synctest.Wait() // Start the timer before advancing the fake clock.
+		write := func(timestamp int64, id byte) {
+			t.Helper()
+			if err := s.WritePacket([]byte{id}, time.Unix(timestamp, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkHeld := func(held int) {
+			t.Helper()
+			s.queueMu.Lock()
+			defer s.queueMu.Unlock()
+			if want := held * (128 + 1); s.bufferedBytes != want {
+				t.Fatalf("buffered %d bytes, want %d", s.bufferedBytes, want)
+			}
+		}
+		tick := func(held int) {
+			t.Helper()
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+			checkHeld(held)
+		}
+
+		write(20, 'b')
+		tick(1)
+		write(10, 'a')
+		write(30, 'c')
+		if err := s.WriteKeyLog([]byte("CLIENT_RANDOM random secret\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FlushKeylogs(); err != nil {
+			t.Fatal(err)
+		}
+		checkHeld(3)
+		tick(1)
+		tick(0) // An idle tick must release the tail.
+
+		write(50, 'd')
+		tick(1)
+		write(50, 'e')
+		write(70, 'g')
+		tick(1) // Equal timestamps keep arrival order across ticks.
+		write(60, 'f')
+		if err := s.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		checkHeld(0)
+		write(90, 'i')
+		tick(1)
+		write(80, 'h')
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkHeld(0)
+
+		assertDSBsBeforePackets(t, output.Bytes(), 1)
+		reader, err := pcapgo.NewNgReader(&output, pcapgo.DefaultNgReaderOptions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, timestamp := range []int64{10, 20, 30, 50, 50, 60, 70, 80, 90} {
+			data, ci, err := reader.ReadPacketData()
+			if err != nil || !bytes.Equal(data, []byte{'a' + byte(i)}) || !ci.Timestamp.Equal(time.Unix(timestamp, 0)) {
+				t.Fatalf("packet %d: data %q, timestamp %v, err %v", i, data, ci.Timestamp, err)
+			}
+		}
+		if _, _, err := reader.ReadPacketData(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after the last packet, got %v", err)
+		}
+	})
 }
 
 func TestSubscriptionQueueLimitIncludesEncoderBatch(t *testing.T) {

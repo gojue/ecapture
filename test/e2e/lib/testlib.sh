@@ -350,13 +350,11 @@ assert_keylog() {
     local keylog_pattern='^(CLIENT_RANDOM|CLIENT_EARLY_TRAFFIC_SECRET|CLIENT_HANDSHAKE_TRAFFIC_SECRET|SERVER_HANDSHAKE_TRAFFIC_SECRET|CLIENT_TRAFFIC_SECRET_[0-9]+|SERVER_TRAFFIC_SECRET_[0-9]+|EXPORTER_SECRET) [0-9A-Fa-f]{64} [0-9A-Fa-f]{32,}$'
     if ! grep -Eq "$keylog_pattern" "$keylog_file"; then
         log_error "No valid NSS keylog line found in $keylog_file"
-        head -n 20 "$keylog_file" >&2 || true
         return 1
     fi
 
     if grep -Evq "^#|^[[:space:]]*$|$keylog_pattern" "$keylog_file"; then
         log_error "Malformed line found in NSS keylog: $keylog_file"
-        grep -Env "^#|^[[:space:]]*$|$keylog_pattern" "$keylog_file" | head -n 20 >&2 || true
         return 1
     fi
 }

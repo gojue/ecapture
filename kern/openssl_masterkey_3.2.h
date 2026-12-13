@@ -19,10 +19,6 @@
 // https://wiki.openssl.org/index.php/TLS1.3
 // Only OpenSSL >= 1.1.1 supports TLS 1.3
 
-#define SSL_TYPE_SSL_CONNECTION 0
-#define SSL_TYPE_QUIC_CONNECTION 1
-#define SSL_TYPE_QUIC_XSO 2
-
 /***********************************************************
  * BPF probe function (OpenSSL 3.2+)
  ***********************************************************/
@@ -36,19 +32,15 @@ int probe_ssl_master_key(struct pt_regs *ctx) {
     }
     debug_bpf_printk("openssl uprobe/SSL_write masterKey PID :%d\n", pid);
 
-    // mastersecret_t sent to userspace
-    struct mastersecret_t *mastersecret = make_event();
-    // Get a ssl_st pointer
     void *ssl_st_ptr = openssl_untag_user_pointer((const void *)PT_REGS_PARM1(ctx));
-    if (!mastersecret) {
-        debug_bpf_printk("mastersecret is null\n");
+    if (!openssl_is_connection(ssl_st_ptr)) {
         return 0;
     }
-    // TODO: check ssl->type, see ssl/ssl_local.h SSL_CONNECTION_FROM_SSL_int macro
-    int type = 0;
-    if (type == SSL_TYPE_QUIC_CONNECTION) {
-        // Reget the address of the ssl->tls as the address of the SSL_CONNECTION
-        debug_bpf_printk("unsupported type: SSL_CONNECTION, coming soon.\n");
+
+    // mastersecret_t sent to userspace
+    struct mastersecret_t *mastersecret = make_event();
+    if (!mastersecret) {
+        debug_bpf_printk("mastersecret is null\n");
         return 0;
     }
 
@@ -149,13 +141,13 @@ int probe_ssl_master_key(struct pt_regs *ctx) {
 
     //////////////////// TLS 1.3 master secret ////////////////////////
 
-    void *es_ptr_tls13 = (void *)(ssl_st_ptr + SSL_CONNECTION_ST_EARLY_SECRET);
-    ret =
-        openssl_probe_read_user(&mastersecret->early_secret, sizeof(mastersecret->early_secret), (void *)es_ptr_tls13);
-    if (ret) {
-        debug_bpf_printk("bpf_probe_read SSL_ST_EARLY_SECRET failed, ret :%d\n", ret);
-        // If the read fails, it may be because TLS 1.3 early data is not enabled, so this error can be ignored
-    }
+    // Do not export ssl->early_secret. In OpenSSL it holds the TLS 1.3 Early
+    // Secret, i.e. HKDF-Extract(0, PSK or zeros), not a traffic secret. Without
+    // a PSK it is a per-hash constant. The real client_early_traffic_secret is
+    // a local variable in tls13_change_cipher_state() and cannot be read here,
+    // so early_secret is always sent as zero. make_event() already copies a
+    // zeroed template; clear the field explicitly to keep that guarantee local.
+    __builtin_memset(&mastersecret->early_secret, 0, sizeof(mastersecret->early_secret));
 
     void *hs_ptr_tls13 = (void *)(ssl_st_ptr + SSL_CONNECTION_ST_HANDSHAKE_SECRET);
     ret = openssl_probe_read_user(

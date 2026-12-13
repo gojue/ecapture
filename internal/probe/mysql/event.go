@@ -18,10 +18,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/gojue/ecapture/v2/internal/domain"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 const (
@@ -104,6 +106,12 @@ func (e *Event) DecodeFromBytes(data []byte) error {
 	return nil
 }
 
+// query returns the captured query bytes with Len clamped to the array size,
+// so String and GetQuery cannot slice out of range on an unvalidated event.
+func (e *Event) query() []byte {
+	return e.Query[:min(e.Len, uint64(len(e.Query)))]
+}
+
 // PerfMonoNs implements domain.MonoNsEvent (ebpf timestamp / bpf_ktime_get_ns).
 func (e *Event) PerfMonoNs() uint64 {
 	return e.Timestamp
@@ -117,7 +125,7 @@ func (e *Event) String() string {
 		e.Len,
 		e.Alllen,
 		e.Retval.String(),
-		unix.ByteSliceToString(e.Query[:e.Len]),
+		unix.ByteSliceToString(e.query()),
 	)
 }
 
@@ -168,7 +176,7 @@ func (e *Event) GetComm() string {
 
 // GetQuery returns the SQL query string
 func (e *Event) GetQuery() string {
-	return unix.ByteSliceToString(e.Query[:e.Len])
+	return unix.ByteSliceToString(e.query())
 }
 
 // GetQueryLen returns the length of the captured query
@@ -189,4 +197,10 @@ func (e *Event) IsTruncated() bool {
 // GetReturnValue returns the dispatch command return value
 func (e *Event) GetReturnValue() DispatchCommandReturn {
 	return e.Retval
+}
+
+// WallTime implements domain.WallClockEvent: the monotonic bpf timestamp
+// converted to wall-clock time.
+func (e *Event) WallTime() time.Time {
+	return clock.MonoToWall(e.Timestamp)
 }

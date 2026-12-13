@@ -20,10 +20,9 @@ import (
 	"fmt"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/gojue/ecapture/v2/internal/domain"
 	"github.com/gojue/ecapture/v2/internal/errors"
+	"github.com/gojue/ecapture/v2/pkg/util/clock"
 )
 
 const (
@@ -159,6 +158,12 @@ func (e *Event) PerfMonoNs() uint64 {
 	return e.Timestamp
 }
 
+// WallTime implements domain.WallClockEvent: the event time converted from the
+// monotonic bpf timestamp to wall-clock time.
+func (e *Event) WallTime() time.Time {
+	return clock.MonoToWall(e.Timestamp)
+}
+
 // String returns a human-readable representation of the event.
 func (e *Event) String() string {
 	direction := "WRITE"
@@ -166,17 +171,7 @@ func (e *Event) String() string {
 		direction = "READ"
 	}
 
-	// 2. 获取时间偏移量
-	offsetNs, err := getClockOffset()
-	if err != nil {
-		panic(err)
-	}
-	// 3. 计算绝对时间戳（纳秒）
-	absoluteTimeNs := int64(e.Timestamp) + offsetNs
-
-	// 4. 将纳秒转换为 Go 的 time.Time 对象
-	// time.Unix(sec, nsec)
-	eventTime := time.Unix(0, absoluteTimeNs)
+	eventTime := e.WallTime()
 
 	dataStr := string(e.GetData())
 
@@ -204,11 +199,7 @@ func (e *Event) StringHex() string {
 		direction = "READ"
 	}
 
-	offsetNs, err := getClockOffset()
-	if err != nil {
-		panic(err)
-	}
-	ts := time.Unix(0, int64(e.Timestamp)+offsetNs)
+	ts := e.WallTime()
 
 	hexData := dumpByteSlice(e.GetData(), "")
 
@@ -385,26 +376,4 @@ func dumpByteSlice(b []byte, prefix string) *bytes.Buffer {
 		}
 	}
 	return bb
-}
-
-// getClockOffset 计算 CLOCK_REALTIME (绝对时间) 和 CLOCK_MONOTONIC (单调时间) 之间的差值。
-// 这个差值实际上就是系统的启动时间 (Boot Time)。
-func getClockOffset() (int64, error) {
-	var tsReal, tsMono unix.Timespec
-
-	// 获取当前墙上时间 (绝对时间)
-	if err := unix.ClockGettime(unix.CLOCK_REALTIME, &tsReal); err != nil {
-		return 0, fmt.Errorf("failed to get CLOCK_REALTIME: %w", err)
-	}
-
-	// 获取当前单调时间 (自启动以来的时间)
-	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &tsMono); err != nil {
-		return 0, fmt.Errorf("failed to get CLOCK_MONOTONIC: %w", err)
-	}
-
-	// 转换为纳秒并计算差值
-	realNs := tsReal.Sec*1e9 + tsReal.Nsec
-	monoNs := tsMono.Sec*1e9 + tsMono.Nsec
-
-	return realNs - monoNs, nil
 }

@@ -55,7 +55,7 @@ type MasterSecretEvent struct {
 
 	// TLS 1.3 secrets
 	CipherId               uint32             `json:"cipherId"`               // Cipher suite ID
-	EarlySecret            [EvpMaxMdSize]byte `json:"earlySecret"`            // EARLY_EXPORTER_SECRET
+	EarlySecret            [EvpMaxMdSize]byte `json:"earlySecret"`            // OpenSSL: zero (HKDF Early Secret, not exported); BoringSSL: early_traffic_secret_
 	HandshakeSecret        [EvpMaxMdSize]byte `json:"handshakeSecret"`        // Handshake secret (internal)
 	HandshakeTrafficHash   [EvpMaxMdSize]byte `json:"handshakeTrafficHash"`   // Handshake traffic hash
 	ClientAppTrafficSecret [EvpMaxMdSize]byte `json:"clientAppTrafficSecret"` // CLIENT_TRAFFIC_SECRET_0
@@ -214,7 +214,9 @@ func (e *MasterSecretEvent) GetCipherId() uint32 {
 	return e.CipherId
 }
 
-// GetEarlySecret returns the early secret (TLS 1.3).
+// GetEarlySecret returns the TLS 1.3 early slot. For OpenSSL it is always zero:
+// ssl->early_secret is HKDF-Extract(0, PSK or zeros), not a keylog secret, so the
+// eBPF probe does not export it. For BoringSSL it carries early_traffic_secret_.
 func (e *MasterSecretEvent) GetEarlySecret() []byte {
 	return e.EarlySecret[:]
 }

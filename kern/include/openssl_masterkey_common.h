@@ -16,6 +16,8 @@ struct mastersecret_t {
 
     /* TLS 1.3 */
     u32 cipher_id;
+    // Kept for ABI compatibility only and always zero. OpenSSL's ssl->early_secret is the
+    // TLS 1.3 Early Secret, HKDF-Extract(0, PSK or zeros), not CLIENT_EARLY_TRAFFIC_SECRET.
     u8 early_secret[EVP_MAX_MD_SIZE];
     u8 handshake_secret[EVP_MAX_MD_SIZE];
     u8 handshake_traffic_hash[EVP_MAX_MD_SIZE];

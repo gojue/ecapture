@@ -15,12 +15,15 @@
 package base
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gojue/ecapture/v2/internal/config"
 	"github.com/gojue/ecapture/v2/internal/domain"
+	"github.com/gojue/ecapture/v2/internal/logger"
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
 )
 
@@ -213,4 +216,33 @@ type mockCloser struct {
 func (m *mockCloser) Close() error {
 	m.closed = true
 	return nil
+}
+
+type secretEvent struct {
+	domain.Event
+	calls int
+}
+
+func (e *secretEvent) String() string { e.calls++; return "captured-payload" }
+func (e *secretEvent) UUID() string   { e.calls++; return "client-random" }
+
+func TestLogDecodedEventDoesNotRenderPayload(t *testing.T) {
+	var buf bytes.Buffer
+	p := NewBaseProbe("test-probe")
+	ev := &secretEvent{}
+	for _, debug := range []bool{false, true} {
+		buf.Reset()
+		p.logger = logger.New(&buf, debug).WithProbe(p.name)
+		p.logDecodedEvent(ev)
+		out := buf.String()
+		if ev.calls != 0 || strings.Contains(out, "captured-payload") || strings.Contains(out, "client-random") {
+			t.Fatalf("debug=%v: accessed captured data or identity: %q", debug, out)
+		}
+		if !debug && out != "" {
+			t.Fatalf("unexpected log with debug disabled: %q", out)
+		}
+		if debug && (!strings.Contains(out, p.name) || !strings.Contains(out, "secretEvent") || !strings.Contains(out, "Perf event decoded")) {
+			t.Fatalf("missing probe, event type or message: %q", out)
+		}
+	}
 }
