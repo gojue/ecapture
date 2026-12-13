@@ -77,6 +77,7 @@ func (p *Probe) Initialize(ctx context.Context, cfg domain.Configuration) error 
 	p.Logger().Info().
 		Str("gnutls_path", gnutlsConfig.GnutlsPath).
 		Str("gnutls_version", gnutlsConfig.GnuVersion).
+		Str("asset_version", gnutlsConfig.AssetVersion).
 		Str("capture_mode", gnutlsConfig.CaptureMode).
 		Str("text_source", gnutlsConfig.TextSource).
 		Msg("GnuTLS probe initialized")

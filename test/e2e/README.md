@@ -366,8 +366,12 @@ gates, matching the observable contracts used for OpenSSL and GoTLS. Keep the
 version-to-asset mapping synchronized with the offsets in
 `kern/gnutls_*_kern.c`; upstream 3.8.9 reuses the 3.8.7 asset, 3.8.10 has a
 new layout, and 3.8.11-3.8.13 share the 3.8.11 asset. Distribution patches may
-change private layouts without changing the library version; do not weaken
-assertions to accept startup logs or empty artifacts.
+change private layouts without changing the library version; such builds are
+keyed separately in `gnuTLSBackportAssets` (`<release>@<distro tag>`, e.g.
+`3.8.9@el10` for RHEL 10, whose offsets live in
+`kern/gnutls_3_8_9_el10_kern.c`), with the tag read from the RPM package
+metadata note embedded in the library. Do not weaken assertions to accept
+startup logs or empty artifacts.
 
 Set `E2E_REQUIRE_TLS_METADATA=true` with the OpenSSL text suite to require JA3,
 JA4, TLS version and cipher suite on the pcapng-source typed EVENT. These
