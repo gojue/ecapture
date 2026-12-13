@@ -30,21 +30,30 @@ func NewConsolePublisher(name string, writer io.Writer) *ConsolePublisher {
 func (p *ConsolePublisher) Name() string { return p.name }
 func (p *ConsolePublisher) Close() error { return nil }
 func (p *ConsolePublisher) PublishLog(ctx context.Context, r domain.OperationalLogRecord) error {
-	var record map[string]any
-	message := r.Message
-	if json.Unmarshal([]byte(r.Message), &record) == nil {
-		if v, ok := record["message"].(string); ok {
-			message = v
-		}
-		// Preserve operational fields (errors, startup addresses, etc.) in readable output.
-		delete(record, "message")
-		if len(record) > 0 {
-			fields, _ := json.Marshal(record)
-			message = string(fields) + " " + message
-		}
-	}
-	return p.writeLines(ctx, fmt.Sprintf("[log_type=log module=%s] ", r.Module), []byte(message))
+	return p.writeLines(ctx, fmt.Sprintf("[log_type=log module=%s] ", r.Module), []byte(formatConsoleLog(r.Message)))
 }
+
+func formatConsoleLog(raw string) string {
+	// zerolog.Send emits fields without a message. Print those records as-is.
+	var record map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &record) != nil || record["message"] == nil {
+		return raw
+	}
+	var message *string
+	if json.Unmarshal(record["message"], &message) != nil || message == nil {
+		return raw
+	}
+	delete(record, "message")
+	if len(record) == 0 {
+		return *message
+	}
+	fields, err := json.Marshal(record)
+	if err != nil {
+		return raw
+	}
+	return string(fields) + " " + *message
+}
+
 func (p *ConsolePublisher) PublishEvent(ctx context.Context, e domain.CapturedEventEnvelope) error {
 	switch e.Format {
 	case domain.CaptureFormatPcapng:
