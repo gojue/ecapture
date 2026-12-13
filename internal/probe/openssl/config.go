@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/gojue/ecapture/v2/internal/config"
@@ -332,9 +333,9 @@ func (c *Config) getSslBpfFile(soPath, sslVersion string) error {
 		// The version string lives in libcrypto on several distributions
 		// (e.g. Fedora), so retry detection against the sibling libcrypto of
 		// any libssl.so* path, not only libssl.so.3.
+		// soPath keeps naming libssl: the path-based default below keys on it.
 		if fallbackPath, ok := libcryptoFallbackPath(soPath); ok {
-			soPath = fallbackPath
-			verString, err = detectOpenssl(soPath)
+			verString, err = detectOpenssl(fallbackPath)
 			if err != nil && !goerrors.Is(err, ErrProbeOpensslVerNotFound) {
 				return err
 			}
@@ -547,26 +548,23 @@ func libcryptoFallbackPath(soPath string) (string, bool) {
 	return "", false
 }
 
-// downgradeOpensslVersion selects the asset of the highest supported OpenSSL
-// version that is not newer than ver, comparing versions numerically. It falls
-// back to a default asset chosen from soPath when ver cannot be parsed or is
-// older than every supported version. The returned bool reports whether a
-// version-based (not path-based) candidate was used.
 func (c *Config) downgradeOpensslVersion(ver string, soPath string) (string, bool) {
-	if target, ok := parseOpenSSLVersion(ver); ok {
-		var best opensslVersion
-		var bestKey string
+	var candidates []string
+	// 未找到时，逐步截取ver查找最相近的
+	for i := len(ver) - 1; i > 0; i-- {
+		prefix := ver[:i]
+
+		// 找到所有匹配前缀的key
 		for libKey := range sslVersionBpfMap {
-			cand, ok := parseOpenSSLVersion(libKey)
-			if !ok || target.less(cand) {
-				continue
-			}
-			if bestKey == "" || best.less(cand) {
-				best, bestKey = cand, libKey
+			if strings.HasPrefix(libKey, prefix) && isVersionLessOrEqual(libKey, ver) {
+				candidates = append(candidates, libKey)
 			}
 		}
-		if bestKey != "" {
-			return sslVersionBpfMap[bestKey], true
+
+		if len(candidates) > 0 {
+			// 按ASCII顺序排序，取最大的
+			sort.Strings(candidates)
+			return sslVersionBpfMap[candidates[len(candidates)-1]], true
 		}
 	}
 	var bpfFile string

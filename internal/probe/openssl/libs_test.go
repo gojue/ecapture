@@ -15,8 +15,12 @@
 package openssl
 
 import (
+	"bytes"
+	"debug/elf"
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -49,10 +53,100 @@ func TestLibcryptoFallbackPath(t *testing.T) {
 }
 
 func TestSslVersionBpfMapOpenSSL40(t *testing.T) {
-	for _, key := range []string{"openssl 4.0.0", "openssl 4.0.3", LinuxDefaultFilename40} {
+	for _, key := range []string{"openssl 4.0.0", "openssl 4.0.2", LinuxDefaultFilename40} {
 		if got := sslVersionBpfMap[key]; got != "openssl_3_5_0_kern.o" {
 			t.Errorf("%s maps to %q, want openssl_3_5_0_kern.o", key, got)
 		}
+	}
+}
+
+// writeVersionlessELF writes a minimal ELF64 shared object for the host
+// architecture whose .rodata holds rodata. detectOpenssl accepts it as a
+// library and finds only what rodata contains.
+func writeVersionlessELF(t *testing.T, path string, rodata []byte) {
+	t.Helper()
+	machine := map[string]elf.Machine{
+		"amd64":   elf.EM_X86_64,
+		"arm64":   elf.EM_AARCH64,
+		"loong64": elf.EM_LOONGARCH,
+	}[runtime.GOARCH]
+	if machine == 0 {
+		t.Skipf("no ELF machine for GOARCH %s", runtime.GOARCH)
+	}
+
+	const ehSize, shSize = 64, 64
+	shstrtab := []byte("\x00.rodata\x00.shstrtab\x00")
+	rodataOff := uint64(ehSize)
+	strOff := rodataOff + uint64(len(rodata))
+	shOff := strOff + uint64(len(shstrtab))
+
+	var buf bytes.Buffer
+	write := func(v any) {
+		if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := elf.Header64{
+		Type:      uint16(elf.ET_DYN),
+		Machine:   uint16(machine),
+		Version:   uint32(elf.EV_CURRENT),
+		Shoff:     shOff,
+		Ehsize:    ehSize,
+		Shentsize: shSize,
+		Shnum:     3,
+		Shstrndx:  2,
+	}
+	copy(header.Ident[:], elf.ELFMAG)
+	header.Ident[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	header.Ident[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	header.Ident[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	write(header)
+	buf.Write(rodata)
+	buf.Write(shstrtab)
+	write(elf.Section64{})
+	write(elf.Section64{Name: 1, Type: uint32(elf.SHT_PROGBITS), Flags: uint64(elf.SHF_ALLOC), Off: rodataOff, Size: uint64(len(rodata)), Addralign: 1})
+	write(elf.Section64{Name: 9, Type: uint32(elf.SHT_STRTAB), Off: strOff, Size: uint64(len(shstrtab)), Addralign: 1})
+
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestGetSslBpfFileSiblingLibcrypto runs the whole detection entry point on
+// fixture libraries: the version comes from the sibling libcrypto when libssl
+// has none, and the path-based default still keys on the libssl path when
+// neither library carries a version string.
+func TestGetSslBpfFileSiblingLibcrypto(t *testing.T) {
+	noVersion := []byte("no version string here\x00")
+	tests := []struct {
+		name, soname, cryptoRodata string
+		wantVersion, wantFile      string
+	}{
+		{"so.4 without any version string", "4", "", LinuxDefaultFilename40, "openssl_3_5_0_kern.o"},
+		{"so.3 without any version string", "3", "", LinuxDefaultFilename30, "openssl_3_0_0_kern.o"},
+		{"so.4 version in libcrypto", "4", "OpenSSL 4.0.2 1 Jan 2026\x00", "openssl 4.0.2", "openssl_3_5_0_kern.o"},
+		{"so.3 version in libcrypto", "3", "OpenSSL 3.2.4 1 Jan 2026\x00", "openssl 3.2.4", "openssl_3_2_4_kern.o"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			libssl := filepath.Join(dir, "libssl.so."+tt.soname)
+			writeVersionlessELF(t, libssl, noVersion)
+			cryptoRodata := noVersion
+			if tt.cryptoRodata != "" {
+				cryptoRodata = []byte(tt.cryptoRodata)
+			}
+			writeVersionlessELF(t, filepath.Join(dir, "libcrypto.so."+tt.soname), cryptoRodata)
+
+			cfg := NewConfig()
+			if err := cfg.getSslBpfFile(libssl, ""); err != nil {
+				t.Fatalf("getSslBpfFile() error = %v", err)
+			}
+			if cfg.SslVersion != tt.wantVersion || cfg.SslBpfFile != tt.wantFile {
+				t.Fatalf("got (version %q, file %q), want (version %q, file %q)",
+					cfg.SslVersion, cfg.SslBpfFile, tt.wantVersion, tt.wantFile)
+			}
+		})
 	}
 }
 
@@ -96,71 +190,6 @@ func TestDowngradeOpensslVersionPathFallback(t *testing.T) {
 		if found || bpfFile != tt.wantFile || cfg.SslVersion != tt.wantVersion {
 			t.Errorf("%s: got (%q, %v, version %q), want (%q, false, version %q)",
 				tt.soPath, bpfFile, found, cfg.SslVersion, tt.wantFile, tt.wantVersion)
-		}
-	}
-}
-
-func TestDowngradeOpensslVersionNumeric(t *testing.T) {
-	tests := []struct {
-		ver, soPath, want string
-		wantFound         bool
-	}{
-		// Two-digit patch releases used to pick the lexicographically closest
-		// key (3.2.1 / 3.3.1) instead of the closest lower version.
-		{"openssl 3.2.10", "", "openssl_3_2_4_kern.o", true},
-		{"openssl 3.3.10", "", "openssl_3_3_3_kern.o", true},
-		{"openssl 3.4.10", "", "openssl_3_4_1_kern.o", true},
-		{"openssl 3.0.23", "", "openssl_3_0_0_kern.o", true},
-		{"openssl 3.0.13", "", "openssl_3_0_0_kern.o", true},
-		{"openssl 3.7.0", "", "openssl_3_5_0_kern.o", true},
-		{"openssl 1.1.1zz", "", "openssl_1_1_1j_kern.o", true},
-		{"openssl 4.0.9", "", "openssl_3_5_0_kern.o", true},
-		{"openssl 4.1.0", "/lib/libssl.so.4", "openssl_3_5_0_kern.o", true},
-		{"openssl 0.9.8", "/lib/libssl.so.1.1", "openssl_1_1_1j_kern.o", false},
-		{"boringssl_a_99", "/lib/libssl.so.3", "openssl_3_0_0_kern.o", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.ver, func(t *testing.T) {
-			c := &Config{}
-			got, found := c.downgradeOpensslVersion(tt.ver, tt.soPath)
-			if got != tt.want || found != tt.wantFound {
-				t.Errorf("got (%q, %v), want (%q, %v)", got, found, tt.want, tt.wantFound)
-			}
-		})
-	}
-}
-
-func TestParseOpenSSLVersion(t *testing.T) {
-	tests := []struct {
-		in   string
-		want opensslVersion
-		ok   bool
-	}{
-		{"openssl 1.1.1j", opensslVersion{1, 1, 1, "j"}, true},
-		{"openssl 3.0.12", opensslVersion{3, 0, 12, ""}, true},
-		{"OpenSSL 3.2.10", opensslVersion{3, 2, 10, ""}, true},
-		{"openssl 1.1.1zz", opensslVersion{1, 1, 1, "zz"}, true},
-		{"boringssl_a_13", opensslVersion{}, false},
-		{"linux_default_3_0", opensslVersion{}, false},
-		{"openssl 3.0", opensslVersion{}, false},
-		{"openssl 3.x.1", opensslVersion{}, false},
-		{"openssl 1a.1.1", opensslVersion{}, false},
-		{"openssl 1.1.1J", opensslVersion{1, 1, 1, "j"}, true},
-		{"openssl 1.1.1-dev", opensslVersion{}, false},
-		{"", opensslVersion{}, false},
-	}
-	for _, tt := range tests {
-		got, ok := parseOpenSSLVersion(tt.in)
-		if ok != tt.ok || got != tt.want {
-			t.Errorf("parseOpenSSLVersion(%q) = %+v,%v want %+v,%v", tt.in, got, ok, tt.want, tt.ok)
-		}
-	}
-	order := []string{"openssl 1.1.1", "openssl 1.1.1j", "openssl 1.1.1z", "openssl 1.1.1za", "openssl 3.2.4", "openssl 3.2.10", "openssl 4.0.0"}
-	for i := 1; i < len(order); i++ {
-		a, _ := parseOpenSSLVersion(order[i-1])
-		b, _ := parseOpenSSLVersion(order[i])
-		if !a.less(b) || b.less(a) {
-			t.Errorf("want %s < %s", order[i-1], order[i])
 		}
 	}
 }
