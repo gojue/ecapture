@@ -146,6 +146,12 @@ func (p *Probe) Stop(ctx context.Context) error {
 
 // Close closes the MySQL probe and releases resources
 func (p *Probe) Close() error {
+	// Initialize returns on an invalid configuration before
+	// BaseProbe.Initialize creates the logger, and nothing is attached yet.
+	if p.Logger() == nil {
+		return p.BaseProbe.Close()
+	}
+
 	p.Logger().Info().
 		Str("probe", p.Name()).
 		Msg("Closing MySQL probe")
