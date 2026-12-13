@@ -239,6 +239,34 @@ func TestKeylogHandler_Handle_TLS13(t *testing.T) {
 	}
 }
 
+func TestKeylogHandlerTLS13IgnoresUnusedSecretBytes(t *testing.T) {
+	writer := newMockKeylogWriter()
+	handler := NewKeylogHandler(writer)
+	secret := make([]byte, EvpMaxMdSize)
+	secret[32] = 1 // Outside the SHA-256 secret.
+	event := &mockMasterSecretEvent{
+		version:                0x0304,
+		cipherId:               uint32(hkdf.TlsAes128GcmSha256),
+		clientRandom:           bytes.Repeat([]byte{1}, Ssl3RandomSize),
+		clientAppTrafficSecret: secret,
+	}
+	if err := handler.Handle(event); err != nil {
+		t.Fatal(err)
+	}
+	if writer.Len() != 0 {
+		t.Fatal("wrote an all-zero traffic secret")
+	}
+
+	secret[0] = 2
+	if err := handler.Handle(event); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%s %x %x", hkdf.KeyLogLabelClientTraffic, event.clientRandom, secret[:32])
+	if writer.String() != want {
+		t.Fatal("later valid traffic secret missing or malformed")
+	}
+}
+
 func TestKeylogHandler_Handle_DirectTrafficSecrets(t *testing.T) {
 	writer := newMockKeylogWriter()
 	handler := NewKeylogHandler(writer)

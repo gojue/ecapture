@@ -186,6 +186,100 @@ case_keylog() {
         "$packet_file" "$keylog_file" "$E2E_TOKEN" "linux/tls/keylog"
 }
 
+run_quic_keylog_cases() {
+    local enabled offered suite
+    # Check the headers used to build the private server, including no-quic builds.
+    enabled=$(cc -E -P -x c - <<'EOF' | tail -n 1
+#include <openssl/ssl.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L && !defined(OPENSSL_NO_QUIC)
+yes
+#else
+no
+#endif
+EOF
+    ) || return 1
+    if [[ "$enabled" == no ]]; then
+        log_info "Skipping native QUIC keylog cases (require OpenSSL 3.5+ with QUIC)"
+        return 0
+    fi
+    local server="$WORK_DIR/helpers/openssl_quic_server"
+    cc -O2 -Wall -Wextra -Werror -Wl,-rpath,"${OPENSSL_LIB%/*}" \
+        -o "$server" "$E2E_DIR/fixtures/c/openssl_quic_server.c" -lssl -lcrypto || return 1
+    local cli_lib
+    cli_lib=$(resolve_linked_library "$(command -v openssl)" 'libssl[.]so') || return 1
+    if [[ "$(resolve_linked_library "$server" 'libssl[.]so')" != "$OPENSSL_LIB" || "$cli_lib" -ef "$OPENSSL_LIB" ]]; then
+        log_error "QUIC fixture requires a private server library and a separate system client library"
+        return 1
+    fi
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+        -keyout "$WORK_DIR/quic.key" -out "$WORK_DIR/quic.crt" >"$WORK_DIR/quic-cert.log" 2>&1 || return 1
+    local suites=(TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256)
+    offered=$(IFS=:; openssl ciphers -s -tls1_3 -ciphersuites "${suites[*]}") || return 1
+    for suite in "${suites[@]}"; do
+        if [[ ":${offered}:" == *":${suite}:"* ]]; then
+            run_case "linux/tls/keylog-quic-$suite" case_quic_keylog "$server" "$suite"
+        else
+            log_info "Skipping native QUIC keylog $suite (disabled in this OpenSSL configuration)"
+        fi
+    done
+}
+
+case_quic_keylog() (
+    local server="$1" suite="$2" prefix="$WORK_DIR/quic-$2" pid="" port keys hexlen=64
+    unset SSLKEYLOGFILE
+    "$server" "$WORK_DIR/quic.crt" "$WORK_DIR/quic.key" "$E2E_TOKEN" >"$prefix.port" 2>"$prefix.server.log" &
+    pid=$!
+    trap 'stop_capture || true; stop_packet_capture; if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
+    wait_for_receiver_ready "$prefix.port" "$pid" || return 1
+    read -r port <"$prefix.port" || return 1
+    start_packet_capture lo "udp port $port" "$prefix.pcapng" "$prefix.packet.log" || return 1
+    start_capture "$prefix.capture.log" tls --libssl "$OPENSSL_LIB" --model keylog \
+        --keylogfile "$prefix.keys" --output "$prefix.logs.jsonl" || return 1
+    if ! timeout 15 openssl s_client -quic -quiet -ign_eof -alpn ecapture-e2e -ciphersuites "$suite" \
+        -connect "127.0.0.1:$port" -servername localhost -CAfile "$WORK_DIR/quic.crt" -verify_return_error \
+        <<<"${E2E_TOKEN}_REQ" >"$prefix.client.txt" 2>"$prefix.client.log"; then
+        log_error "OpenSSL QUIC client failed for $suite"
+        return 1
+    fi
+    wait "$pid" || return 1
+    pid=""
+    assert_file_contains "$prefix.client.txt" "${E2E_TOKEN}_RESP" "QUIC server response" || return 1
+    stop_capture || return 1
+    stop_packet_capture
+    assert_no_capture_errors "$prefix.capture.log" || return 1
+    assert_keylog "$prefix.keys" || return 1
+
+    [[ "$suite" == *_SHA384 ]] && hexlen=96
+    awk -v n="$hexlen" '
+        /^(CLIENT|SERVER)_(HANDSHAKE_TRAFFIC_SECRET|TRAFFIC_SECRET_0) / {
+            if (random != "" && random != $2 || length($3) != n) bad = 1
+            random = $2
+            seen[$1] = 1
+        }
+        END { exit (bad || length(seen) != 4) }
+    ' "$prefix.keys" || { log_error "Incomplete or inconsistent QUIC keylog for $suite"; return 1; }
+    if ! tshark -n -r "$prefix.pcapng" -d "udp.port==$port,quic" -o "tls.keylog_file:$prefix.keys" \
+        -Y 'quic && tls.handshake.type == 20' -T fields -e udp.srcport -e udp.dstport 2>"$prefix.finished.log" |
+        awk -v port="$port" '$1 == port { server = 1 } $2 == port { client = 1 } END { exit !(server && client) }'; then
+        log_error "Could not decrypt both QUIC handshake Finished messages for $suite"
+        return 1
+    fi
+    # Wireshark reads the same independent UDP capture for both controls.
+    for keys in "" "$prefix.keys"; do
+        tshark -n -r "$prefix.pcapng" -d "udp.port==$port,quic" -o "tls.keylog_file:$keys" \
+            -q -z follow,quic,ascii,0,0 >"$prefix.follow" 2>"$prefix.tshark.log" || return 1
+        if [[ -z "$keys" ]]; then
+            if grep -Fq -- "$E2E_TOKEN" "$prefix.follow"; then
+                log_error "QUIC fixture plaintext was visible without the eCapture keylog"
+                return 1
+            fi
+        else
+            assert_file_contains "$prefix.follow" "${E2E_TOKEN}_REQ" "decrypted QUIC request" || return 1
+            assert_file_contains "$prefix.follow" "${E2E_TOKEN}_RESP" "decrypted QUIC response" || return 1
+        fi
+    done
+)
+
 case_pcapng() {
     local capture_log="$WORK_DIR/pcapng.ecapture.log"
     local operational_log="$WORK_DIR/pcapng.operational.log"
@@ -846,6 +940,7 @@ main() {
     mode_enabled text && run_case "linux/tls/output-log-websocket" case_operational_stream ws
     mode_enabled text && run_case "linux/tls/ecaptureq-receiver-text" case_ecaptureq_text
     mode_enabled keylog && run_case "linux/tls/keylog-tls12-tls13" case_keylog
+    mode_enabled keylog && run_quic_keylog_cases
     mode_enabled keylog && run_case "linux/tls/keylog-stdout" case_keylog_stdout
     mode_enabled keylog && run_case "linux/tls/keylog-tcp" case_keylog_stream tcp
     mode_enabled keylog && run_case "linux/tls/keylog-websocket" case_keylog_stream ws

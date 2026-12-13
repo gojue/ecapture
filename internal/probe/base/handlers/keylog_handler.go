@@ -404,14 +404,13 @@ func (h *KeylogHandler) handleTLS13(event MasterSecretEvent) error {
 	}
 
 	for label, data := range secrets {
-		if len(data) == 0 || isZeroBytes(data) {
-			continue // Skip empty or zero secrets
-		}
-
-		if length > len(data) {
+		if len(data) < length {
 			continue
 		}
 		data = data[:length]
+		if isZeroBytes(data) {
+			continue
+		}
 
 		// Use label+client_random as dedup key
 		dedupKey := newKeylogDedupKey(label, clientRandom)
