@@ -126,6 +126,19 @@ The hook test also sends a request through the system library and requires it
 to be absent from captured output. TCP packet captures filter on the fixture's
 port, including stdout and FIFO cases.
 
+The `multi-libssl` cases pass both files to one capture with a repeated
+`--libssl`: the private copy and the system library, which are the same
+release and resolve to one eBPF object. One client per library sends a request
+in default text mode and in native pcapng mode. Both connections must decode,
+each exactly once, and every packet must be recorded as often as a
+single-library capture of the same interface records it. The start-failure
+case adds a library without any hooked function: the process must exit with an
+error naming it and leave no TC filter, and a reload to that set must restore
+the running capture without holding more BPF file descriptors than before.
+Because these cases attach to the system library, TLS secrets of unrelated
+local processes may enter their keylog data; packets stay limited to the
+fixture's port. They need `tc`.
+
 All TLS traffic goes to a short-lived local server. Linux uses loopback directly. Android reaches the same host-side server through `adb reverse`, so the TLS suite does not depend on public DNS, public CAs, or a third-party response body.
 
 The pcapng check parses the block structure instead of accepting any non-empty file. It requires:

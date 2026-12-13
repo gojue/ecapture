@@ -10,6 +10,9 @@ source "$SCRIPT_DIR/common.sh"
 OPENSSL_CLIENT=""
 SYSTEM_OPENSSL_CLIENT=""
 OPENSSL_LIB=""
+SYSTEM_OPENSSL_LIB=""
+HOOKLESS_OPENSSL_LIB=""
+SINGLE_LIBRARY_SEGMENT_COPIES=""
 DTLS_PEERS=""
 
 build_openssl_client() {
@@ -19,6 +22,7 @@ build_openssl_client() {
         -o "$SYSTEM_OPENSSL_CLIENT" "$E2E_DIR/fixtures/c/openssl_client.c" -lssl -lcrypto
     local system_lib system_crypto fixture_lib_dir="$WORK_DIR/helpers/openssl-lib"
     system_lib="$(resolve_linked_library "$SYSTEM_OPENSSL_CLIENT" 'libssl[.]so')"
+    SYSTEM_OPENSSL_LIB="$system_lib"
     # Uprobes follow the library inode, even across network namespaces. Keep the
     # same library version while excluding unrelated services on shared runners.
     mkdir -p "$fixture_lib_dir"
@@ -27,12 +31,21 @@ build_openssl_client() {
     # Version detection reads the matching libcrypto beside libssl.
     system_crypto="$(resolve_linked_library "$SYSTEM_OPENSSL_CLIENT" 'libcrypto[.]so')"
     cp -L -- "$system_crypto" "$fixture_lib_dir/$(basename "$system_crypto")"
+    # libcrypto carries the same version string as libssl but none of its
+    # functions: it is detected as the same release and no probe attaches.
+    mkdir -p "$WORK_DIR/helpers/openssl-hookless"
+    HOOKLESS_OPENSSL_LIB="$WORK_DIR/helpers/openssl-hookless/$(basename "$system_crypto")"
+    cp -L -- "$system_crypto" "$HOOKLESS_OPENSSL_LIB"
     cc -O2 -Wall -Wextra -Werror -Wl,-rpath,"$fixture_lib_dir" \
         -o "$OPENSSL_CLIENT" "$E2E_DIR/fixtures/c/openssl_client.c" -lssl -lcrypto
     [[ "$(resolve_linked_library "$OPENSSL_CLIENT" 'libssl[.]so')" == "$OPENSSL_LIB" ]] || {
         log_error "OpenSSL fixture did not load its private library"
         return 1
     }
+    if [[ "$OPENSSL_LIB" -ef "$SYSTEM_OPENSSL_LIB" ]]; then
+        log_error "The private and system OpenSSL libraries are the same file"
+        return 1
+    fi
     if mode_enabled text; then
         require_command python3 || return 1
         DTLS_PEERS="$WORK_DIR/helpers/dtls_peers"
@@ -361,6 +374,222 @@ case_text_pcapng() {
     assert_pcapng "$pcap_file" || return 1
     assert_http_event_timestamps_current "$event_file" "linux/tls/text-pcapng" || return 1
     assert_pcapng_plaintext_preview "$pcap_file" "$E2E_TOKEN" "linux/tls/text-pcapng" || return 1
+}
+
+# One request through the private library and one through the system library:
+# two different files, one capture. Each request carries its own marker.
+run_two_library_requests() {
+    local prefix="$1" source
+    for source in private system; do
+        local client="$OPENSSL_CLIENT"
+        [[ "$source" == system ]] && client="$SYSTEM_OPENSSL_CLIENT"
+        if ! timeout 15 "$client" 127.0.0.1 "$TLS_SERVER_PORT" \
+            "/e2e?source=${source}_${E2E_TOKEN}" "$E2E_TOKEN" tls13 >"$prefix.$source.client.log" 2>&1; then
+            log_error "OpenSSL fixture request through the $source library failed"
+            return 1
+        fi
+        assert_file_contains "$prefix.$source.client.log" "$E2E_TOKEN" \
+            "OpenSSL fixture response through the $source library" || return 1
+    done
+}
+
+# How many times a capture holds each TCP payload segment, as the distinct
+# counts found. Loopback delivers a packet to both TC hooks, so the expected
+# value is whatever a single-library capture of the same traffic records.
+payload_segment_copies() {
+    tshark -n -r "$1" -Y 'tcp.len > 0' -T fields \
+        -e tcp.stream -e tcp.srcport -e tcp.seq_raw -e tcp.len 2>/dev/null |
+        sort | uniq -c | awk '{print $1}' | sort -u | paste -sd, -
+}
+
+# Both connections decrypt from the capture's own secrets, each one is in the
+# capture exactly once, and packets are recorded as often as with one library.
+assert_two_library_pcapng() {
+    local pcap_file="$1" label="$2" expected_copies="$3" hellos copies
+    assert_pcapng "$pcap_file" || return 1
+    hellos="$(tshark -n -r "$pcap_file" -Y 'tls.handshake.type == 1' -T fields -e tcp.stream 2>/dev/null | sort -u | wc -l)"
+    if [[ "$hellos" != 2 ]]; then
+        log_error "Expected 2 TLS connections in $label, found $hellos"
+        return 1
+    fi
+    hellos="$(tshark -n -r "$pcap_file" -Y 'tls.handshake.type == 1' 2>/dev/null | wc -l)"
+    if [[ "$hellos" != 2 ]]; then
+        log_error "Expected 2 ClientHello packets in $label, found $hellos"
+        return 1
+    fi
+    copies="$(payload_segment_copies "$pcap_file")"
+    if [[ -z "$expected_copies" || "$copies" != "$expected_copies" ]]; then
+        log_error "Payload segments are captured $copies time(s) in $label; a single library records $expected_copies"
+        return 1
+    fi
+    assert_pcapng_plaintext_preview "$pcap_file" "source=private_${E2E_TOKEN}" "$label/private-library" 0 || return 1
+    assert_pcapng_plaintext_preview "$pcap_file" "source=system_${E2E_TOKEN}" "$label/system-library" 1 || return 1
+}
+
+assert_two_library_text() {
+    local event_file="$1" source kind count
+    for source in private system; do
+        count="$(grep -Fc -- "GET /e2e?source=${source}_${E2E_TOKEN} " "$event_file" || true)"
+        if [[ "$count" != 1 ]]; then
+            log_error "Expected 1 decoded request through the $source library, found $count"
+            return 1
+        fi
+    done
+    for kind in request response; do
+        count="$(grep -Ec "^\[[^]]+\] http/(1\.1|2) $kind " "$event_file" || true)"
+        if [[ "$count" != 2 ]]; then
+            log_error "Expected 2 decoded HTTP $kind events, found $count"
+            return 1
+        fi
+    done
+}
+
+# Record one request through one library, as the reference for how often a
+# packet appears in a capture of this interface.
+single_library_segment_copies() {
+    local prefix="$1"
+    start_capture "$prefix.ecapture.log" tls --libssl "$OPENSSL_LIB" --model pcapng \
+        --output "$prefix.operational.log.logs.jsonl" --ifname lo --pcapfile "$prefix.pcapng" \
+        --keylogfile= "tcp port $TLS_SERVER_PORT" || return 1
+    if ! run_openssl_request tls13 "$prefix.client.log"; then
+        stop_capture
+        return 1
+    fi
+    sleep 2
+    stop_capture || return 1
+    SINGLE_LIBRARY_SEGMENT_COPIES="$(payload_segment_copies "$prefix.pcapng")"
+    log_info "Copies of each payload segment in a single-library capture: $SINGLE_LIBRARY_SEGMENT_COPIES"
+    [[ -n "$SINGLE_LIBRARY_SEGMENT_COPIES" ]]
+}
+
+case_multi_libssl_text_pcapng() {
+    local capture_log="$WORK_DIR/multi-text.ecapture.log"
+    local operational_log="$WORK_DIR/multi-text.operational.log"
+    local event_file="$WORK_DIR/multi-text.events.log"
+    local pcap_file="$WORK_DIR/multi-text.pcapng"
+    single_library_segment_copies "$WORK_DIR/multi-text.single" || return 1
+    start_capture "$capture_log" tls --libssl "$OPENSSL_LIB" --libssl "$SYSTEM_OPENSSL_LIB" --model text \
+        --output "$operational_log.logs.jsonl" --output "$event_file.events.jsonl" --ifname lo \
+        --pcapfile "$pcap_file" "tcp port $TLS_SERVER_PORT" || return 1
+    if ! run_two_library_requests "$WORK_DIR/multi-text" ||
+        ! wait_for_file_contains "$event_file" "source=system_${E2E_TOKEN}" "decrypted system-library request"; then
+        stop_capture
+        return 1
+    fi
+    sleep 2
+    stop_capture
+
+    assert_no_capture_errors "$capture_log" || return 1
+    assert_two_library_text "$event_file" || return 1
+    assert_output_isolation "$operational_log" "$event_file" "$E2E_TOKEN" || return 1
+    assert_two_library_pcapng "$pcap_file" "linux/tls/multi-libssl-text-pcapng" "$SINGLE_LIBRARY_SEGMENT_COPIES"
+}
+
+case_multi_libssl_pcapng() {
+    local capture_log="$WORK_DIR/multi-pcapng.ecapture.log"
+    local operational_log="$WORK_DIR/multi-pcapng.operational.log"
+    local pcap_file="$WORK_DIR/multi-pcapng.pcapng"
+    single_library_segment_copies "$WORK_DIR/multi-pcapng.single" || return 1
+    start_capture "$capture_log" tls --libssl "$OPENSSL_LIB" --libssl "$SYSTEM_OPENSSL_LIB" --model pcapng \
+        --output "$operational_log.logs.jsonl" --ifname lo --pcapfile "$pcap_file" \
+        --keylogfile= "tcp port $TLS_SERVER_PORT" || return 1
+    if ! run_two_library_requests "$WORK_DIR/multi-pcapng"; then
+        stop_capture
+        return 1
+    fi
+    sleep 2
+    stop_capture
+
+    assert_no_capture_errors "$capture_log" || return 1
+    assert_output_isolation "$operational_log" "$pcap_file" "$E2E_TOKEN" || return 1
+    assert_two_library_pcapng "$pcap_file" "linux/tls/multi-libssl-pcapng" "$SINGLE_LIBRARY_SEGMENT_COPIES"
+}
+
+# File descriptors of the capture process that hold kernel BPF objects or the
+# perf events that attach them.
+bpf_fd_census() {
+    local pid="$1" fd count=0
+    for fd in "/proc/$pid/fd"/*; do
+        case "$(readlink "$fd" 2>/dev/null || true)" in
+        anon_inode:bpf* | 'anon_inode:[perf_event]') count=$((count + 1)) ;;
+        esac
+    done
+    printf '%s\n' "$count"
+}
+
+tc_filter_state() {
+    tc filter show dev lo ingress
+    tc filter show dev lo egress
+}
+
+# The second library is detected like the first but has none of the hooked
+# functions, so the start fails after the probes of the first library, the
+# packet capture and the outputs were set up. All of that must be released.
+case_multi_libssl_start_failure() {
+    require_command tc || return 1
+    local capture_log="$WORK_DIR/multi-fail.ecapture.log"
+    local operational_log="$WORK_DIR/multi-fail.operational.log"
+    local event_file="$WORK_DIR/multi-fail.events.log"
+    local pcap_file="$WORK_DIR/multi-fail.pcapng"
+    local failure="in $HOOKLESS_OPENSSL_LIB: symbol not found"
+    local tc_before status=0
+    single_library_segment_copies "$WORK_DIR/multi-fail.single" || return 1
+    tc_before="$(tc_filter_state)"
+
+    # A process that cannot start exits with an error and leaves no TC filter.
+    timeout 60 "$ECAPTURE_BINARY" tls --libssl "$OPENSSL_LIB" --libssl "$HOOKLESS_OPENSSL_LIB" --model pcapng \
+        --ifname lo --pcapfile "$WORK_DIR/multi-fail.start.pcapng" --keylogfile= \
+        "tcp port $TLS_SERVER_PORT" >"$WORK_DIR/multi-fail.start.log" 2>&1 || status=$?
+    if ((status == 0 || status == 124)); then
+        log_error "Capture with a library that has no hook did not fail (exit=$status)"
+        return 1
+    fi
+    assert_file_contains "$WORK_DIR/multi-fail.start.log" "probe start failed" "start failure" || return 1
+    assert_file_contains "$WORK_DIR/multi-fail.start.log" "$failure" "start failure naming the library" || return 1
+    if [[ "$(tc_filter_state)" != "$tc_before" ]]; then
+        log_error "The failed start left TC filters on lo"
+        return 1
+    fi
+
+    # A reload that cannot start restores the running capture in the same
+    # process: it must hold no more BPF objects than before the reload.
+    local port=$((30000 + RANDOM % 20000))
+    local request_body="$WORK_DIR/multi-fail.request.json" response_body="$WORK_DIR/multi-fail.response.json"
+    local census_before census_after
+    start_capture "$capture_log" tls --libssl "$OPENSSL_LIB" --libssl "$SYSTEM_OPENSSL_LIB" --model text \
+        --config-listen "127.0.0.1:$port" \
+        --output "$operational_log.logs.jsonl" --output "$event_file.events.jsonl" --ifname lo \
+        --pcapfile "$pcap_file" "tcp port $TLS_SERVER_PORT" || return 1
+    census_before="$(bpf_fd_census "$CAPTURE_PID")"
+    printf '{"opensslpaths":["%s","%s"],"capturemode":"text","text_source":"pcapng","ifname":"lo","pcapfile":"%s","pcapfilter":"tcp port %s"}\n' \
+        "$OPENSSL_LIB" "$HOOKLESS_OPENSSL_LIB" "$pcap_file" "$TLS_SERVER_PORT" >"$request_body"
+    if ! post_config_update "http://127.0.0.1:$port/tls" "$request_body" "$response_body" 0; then
+        stop_capture
+        return 1
+    fi
+    census_after="$(bpf_fd_census "$CAPTURE_PID")"
+    log_info "BPF file descriptors: $census_before before the failed reload, $census_after after"
+    if ((census_before == 0)) || [[ "$census_after" != "$census_before" ]]; then
+        log_error "BPF file descriptors changed across the failed reload: $census_before before, $census_after after"
+        stop_capture
+        return 1
+    fi
+    if ! run_two_library_requests "$WORK_DIR/multi-fail" ||
+        ! wait_for_file_contains "$event_file" "source=system_${E2E_TOKEN}" "decrypted request after the failed reload"; then
+        stop_capture
+        return 1
+    fi
+    sleep 2
+    stop_capture
+
+    assert_file_contains "$capture_log" "$failure" "reload failure naming the library" || return 1
+    assert_file_contains "$capture_log" "previous generation restored" "restored generation" || return 1
+    assert_two_library_text "$event_file" || return 1
+    assert_two_library_pcapng "$pcap_file" "linux/tls/multi-libssl-start-failure" "$SINGLE_LIBRARY_SEGMENT_COPIES" || return 1
+    if [[ "$(tc_filter_state)" != "$tc_before" ]]; then
+        log_error "The capture left TC filters on lo"
+        return 1
+    fi
 }
 
 case_text_key_update() {
@@ -959,6 +1188,9 @@ main() {
     mode_enabled pcapng && run_case "linux/tls/pcapng-stdout" case_pcapng_stdout
     mode_enabled pcapng && run_case "linux/tls/ecaptureq-receiver-pcapng" case_ecaptureq_pcapng
     mode_enabled text && run_case "linux/tls/text-pcapng-http-default-source" case_text_pcapng
+    mode_enabled text && run_case "linux/tls/multi-libssl-text-pcapng" case_multi_libssl_text_pcapng
+    mode_enabled pcapng && run_case "linux/tls/multi-libssl-pcapng" case_multi_libssl_pcapng
+    mode_enabled text && run_case "linux/tls/multi-libssl-start-failure" case_multi_libssl_start_failure
     if mode_enabled text; then
         local suite
         for suite in aes128 aes256 chacha; do
