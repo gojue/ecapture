@@ -77,11 +77,19 @@ A local capture session (`NewSession`, and `NewLowLatencySession` behind the
 decrypted-text path) bounds the packets it has accepted but not yet handed to
 its sink, including the batch held for the DSB grace period or blocked in a
 slow sink, to 256 MiB charged as data + argv + 128 bytes per packet. When the
-bound is reached the newest packet is dropped without an error; DSBs and the
-section/interface header blocks are never dropped. Drops are counted
-(`Session.DroppedPackets`), logged as one `pcapng packet queue full` warning
-per second, and summarized at Close; the strict E2E log check treats that
-warning as a failure. A dropped packet leaves a TCP sequence gap: the
+bound is reached the newest packet is dropped without a per-packet error; DSBs
+and the section/interface header blocks are never dropped. Drops are counted
+(`Session.DroppedPackets`) and logged as one `pcapng packet queue full` warning
+per second; the strict E2E log check treats that warning as a failure. Capture
+continues, and every accepted packet is still written, but the result is
+partial: `Session.Close` logs one `pcapng capture is incomplete` warning with
+the total and returns one error wrapping `pcapng.ErrIncompleteCapture` with
+the drop count. `PcapngHandler.Close` never
+downgrades it as an empty capture, so it reaches the CLI through the probe's
+Close and the process exits nonzero; on reload it ends the process like any
+other failed generation shutdown. A packet leaves the encoder batch when its
+charge is released, so retained packet memory follows the charge even while a
+sink blocks in the middle of a batch. A dropped packet leaves a TCP sequence gap: the
 decryption SDK does not emit plaintext past the gap for that direction, so
 decrypted output for that connection is incomplete, never misaligned. If the
 SDK's out-of-order buffer for that direction then exceeds its limit, the SDK
