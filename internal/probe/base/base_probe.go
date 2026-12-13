@@ -27,7 +27,6 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/perf"
 	"github.com/cilium/ebpf/ringbuf"
-	"github.com/rs/zerolog"
 
 	"github.com/gojue/ecapture/v2/internal/config"
 	"github.com/gojue/ecapture/v2/internal/domain"
@@ -316,17 +315,10 @@ func (p *BaseProbe) Config() domain.Configuration {
 	return p.config
 }
 
-// Logger returns the probe's logger. Before Initialize has installed the
-// runtime logger it returns a no-op logger, so the Close path of a probe whose
-// Initialize failed early can log without a nil check.
+// Logger returns the probe's logger.
 func (p *BaseProbe) Logger() *logger.Logger {
-	if p.logger == nil {
-		return nopLogger
-	}
 	return p.logger
 }
-
-var nopLogger = logger.NewFromZerolog(zerolog.Nop())
 
 // Dispatcher returns the event dispatcher.
 func (p *BaseProbe) Dispatcher() domain.EventDispatcher {
