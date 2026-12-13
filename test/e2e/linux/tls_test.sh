@@ -901,6 +901,7 @@ case_pcapng_burst() {
     local capture_log="$WORK_DIR/pcapng-burst.ecapture.log"
     local client_log="$WORK_DIR/pcapng-burst.client.log"
     local pcap_file="$WORK_DIR/openssl-burst.pcapng"
+    local min_packets=1024 attempt
     start_capture "$capture_log" tls --libssl "$OPENSSL_LIB" --model pcapng \
         --ifname lo --pcapfile "$pcap_file" --keylogfile= "tcp port $TLS_SERVER_PORT" || return 1
     if ! run_openssl_burst "$client_log"; then
@@ -908,14 +909,21 @@ case_pcapng_burst() {
         return 1
     fi
     sleep 2
-    stop_capture
+    # Clients can exit while the perf reader still has burst packets to deliver.
+    # The final checks below inspect the closed file, including its last batch.
+    for ((attempt = 0; attempt < 30; attempt++)); do
+        kill -0 "$CAPTURE_PID" 2>/dev/null || break
+        "$PCAPNG_CHECK" --require-dsb --min-packets "$min_packets" "$pcap_file" >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+    stop_capture || return 1
 
     assert_file_contains "$capture_log" "Probe closed" \
         "graceful capture shutdown" || return 1
     assert_no_capture_errors "$capture_log" || return 1
     assert_file_not_contains "$capture_log" "Packet captured:" \
         "per-packet INFO output in pcapng mode" || return 1
-    assert_pcapng "$pcap_file" 1024 || return 1
+    assert_pcapng "$pcap_file" "$min_packets" || return 1
     assert_pcapng_plaintext_preview \
         "$pcap_file" "$E2E_TOKEN" "linux/tls/pcapng-burst"
 }
