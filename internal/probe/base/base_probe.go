@@ -22,6 +22,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/perf"
@@ -456,7 +457,7 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
-		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
+		p.logDecodedEvent(event)
 
 		if mn, ok := domain.AsMonoNsEvent(event); ok {
 			p.logPerfDispatchDebug("no reorder", mn)
@@ -467,9 +468,18 @@ func (p *BaseProbe) perfEventLoop(rd *perf.Reader, em *ebpf.Map, decoder domain.
 	}
 }
 
+// Event strings and UUIDs can contain captured data or connection identifiers.
+func (p *BaseProbe) logDecodedEvent(event domain.Event) {
+	if log := p.logger.Debug(); log.Enabled() {
+		log.Str("event_go_type", fmt.Sprintf("%T", event)).Msg("Perf event decoded")
+	}
+}
+
 func (p *BaseProbe) logPerfDispatchDebug(phase string, mn domain.MonoNsEvent) {
 	// Substrings "no reorder" / "after reorder" are relied on by external log verification tools.
-	p.logger.Debug().Msgf("%s perf dispatch (%s) mono_ns=%d", p.name, phase, mn.PerfMonoNs())
+	if log := p.logger.Debug(); log.Enabled() {
+		log.Msgf("%s perf dispatch (%s) mono_ns=%d", p.name, phase, mn.PerfMonoNs())
+	}
 }
 
 // preprocessEvent reports whether the event should enter output dispatch.
@@ -484,18 +494,17 @@ func (p *BaseProbe) preprocessEvent(decoder domain.EventDecoder, event domain.Ev
 	return false
 }
 
-func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder domain.EventDecoder, lagNs uint64) {
+// perfRecordReader is the subset of *perf.Reader used by perfEventLoopOrdered.
+type perfRecordReader interface {
+	Read() (perf.Record, error)
+	SetDeadline(t time.Time)
+}
+
+func (p *BaseProbe) perfEventLoopOrdered(rd perfRecordReader, em *ebpf.Map, decoder domain.EventDecoder, lagNs uint64) {
 	reorder := newPerfLagReorder(lagNs)
-	defer func() {
-		for _, ev := range reorder.flushAll() {
-			if mn, ok := domain.AsMonoNsEvent(ev); ok {
-				p.logPerfDispatchDebug("after reorder", mn)
-			}
-			if err := p.dispatcher.Dispatch(ev); err != nil && !errors.IsPipelineError(err) {
-				p.logger.Warn().Err(err).Msg("Failed to dispatch reordered event")
-			}
-		}
-	}()
+	// Keep the closure: flushAll must run when the loop returns, not when the
+	// defer statement is evaluated.
+	defer func() { p.dispatchReordered(reorder.flushAll()) }()
 
 	for {
 		select {
@@ -505,10 +514,17 @@ func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder 
 		default:
 		}
 
+		// While events are held back, bound the wait so they are emitted
+		// after the lag window even if no further samples arrive.
+		rd.SetDeadline(nextReadDeadline(reorder.pending(), lagNs, time.Now()))
 		record, err := rd.Read()
 		if err != nil {
 			if stderrors.Is(err, perf.ErrClosed) {
 				return
+			}
+			if isReadTimeout(err) {
+				p.dispatchReordered(reorder.flushAll())
+				continue
 			}
 			p.logger.Warn().Err(err).Msg("Error reading from perf buffer")
 			continue
@@ -532,7 +548,7 @@ func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder 
 		if !p.preprocessEvent(decoder, event) {
 			continue
 		}
-		p.logger.Debug().Str("event", event.String()).Msg("Perf event decoded")
+		p.logDecodedEvent(event)
 
 		mn, ok := domain.AsMonoNsEvent(event)
 		if !ok {
@@ -542,15 +558,35 @@ func (p *BaseProbe) perfEventLoopOrdered(rd *perf.Reader, em *ebpf.Map, decoder 
 			continue
 		}
 
-		for _, ev := range reorder.push(mn) {
-			if out, ok2 := domain.AsMonoNsEvent(ev); ok2 {
-				p.logPerfDispatchDebug("after reorder", out)
-			}
-			if err := p.dispatcher.Dispatch(ev); err != nil && !errors.IsPipelineError(err) {
-				p.logger.Warn().Err(err).Msg("Failed to dispatch reordered event")
-			}
+		p.dispatchReordered(reorder.push(mn))
+	}
+}
+
+// dispatchReordered dispatches events released by the perf reorder buffer.
+// The lag, idle-timeout and shutdown flushes share it so they log alike.
+func (p *BaseProbe) dispatchReordered(events []domain.Event) {
+	for _, ev := range events {
+		if mn, ok := domain.AsMonoNsEvent(ev); ok {
+			p.logPerfDispatchDebug("after reorder", mn)
+		}
+		if err := p.dispatcher.Dispatch(ev); err != nil && !errors.IsPipelineError(err) {
+			p.logger.Warn().Err(err).Msg("Failed to dispatch reordered event")
 		}
 	}
+}
+
+// nextReadDeadline returns the read deadline to arm before a perf Read: now+lag
+// while the reorder buffer holds events, otherwise no deadline (zero time).
+func nextReadDeadline(pending int, lagNs uint64, now time.Time) time.Time {
+	if pending > 0 {
+		return now.Add(time.Duration(lagNs))
+	}
+	return time.Time{}
+}
+
+// isReadTimeout reports whether a perf Read error is a deadline expiry.
+func isReadTimeout(err error) bool {
+	return stderrors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // StartRingbufReader starts a ringbuf reader for the given map.

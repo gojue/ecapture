@@ -183,6 +183,44 @@ func TestPcapngHandlerConvertsMonotonicPacketTimestamp(t *testing.T) {
 	}
 }
 
+func TestPcapngHandler_Handle_UsesWallClockTimestamp(t *testing.T) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		t.Skipf("clock_gettime unavailable: %v", err)
+	}
+	sink := newMockPcapngSink()
+	handler, err := NewPcapngHandler(sink, "test-interface", "", newTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := &mockPacketEvent{
+		timestamp:  uint64(ts.Sec*1e9 + ts.Nsec),
+		packetData: []byte{0x45, 0x00, 0x00, 0x14},
+		packetLen:  4,
+	}
+	if err = handler.Handle(event); err != nil {
+		t.Fatal(err)
+	}
+	if err = handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := pcapgo.NewNgReader(bytes.NewReader(sink.Bytes()), pcapgo.DefaultNgReaderOptions)
+	if err != nil {
+		t.Fatalf("parse pcapng: %v", err)
+	}
+	_, ci, err := reader.ReadPacketData()
+	if err != nil {
+		t.Fatalf("read packet: %v", err)
+	}
+	if ci.Timestamp.Year() < 2020 {
+		t.Fatalf("packet timestamp %v is not wall-clock time", ci.Timestamp)
+	}
+	if d := time.Since(ci.Timestamp); d < -time.Minute || d > time.Minute {
+		t.Fatalf("packet timestamp %v is %v away from now", ci.Timestamp, d)
+	}
+}
+
 func TestPcapngHandler_Handle_NilEvent(t *testing.T) {
 	sink := newMockPcapngSink()
 	handler, err := NewPcapngHandler(sink, "test-interface", "tcp port 80", newTestLogger())
@@ -344,5 +382,48 @@ func TestPcapngObserversReceiveNormalizedInputsDespiteAnotherFailure(t *testing.
 	}
 	if !bytes.Contains(sink.Bytes(), healthy.keylogs[0]) {
 		t.Fatal("observer failure skipped the native DSB")
+	}
+}
+
+type flushFailingPcapngSink struct {
+	*mockPcapngSink
+	err error
+}
+
+func (s *flushFailingPcapngSink) Flush() error { return s.err }
+
+// A capture that saw no packet (an idle interface, or a reload before any
+// traffic) must not fail Close: that error ended the process on reload.
+func TestPcapngHandlerCloseWithoutPacketsSucceeds(t *testing.T) {
+	for _, lowLatency := range []bool{false, true} {
+		var logs bytes.Buffer
+		handler, err := newPcapngHandler(newMockPcapngSink(), "lo", "", logger.New(&logs, false), lowLatency)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := handler.Close(); err != nil {
+			t.Fatalf("lowLatency=%v: Close of an empty capture = %v, want nil", lowLatency, err)
+		}
+		if !bytes.Contains(logs.Bytes(), []byte("nothing captured")) {
+			t.Fatalf("lowLatency=%v: empty capture was not reported in the log: %q", lowLatency, logs.String())
+		}
+		if err := handler.Close(); err != nil {
+			t.Fatalf("lowLatency=%v: repeated Close = %v", lowLatency, err)
+		}
+	}
+}
+
+// Only the empty-capture notice is downgraded; a real output failure still
+// fails Close.
+func TestPcapngHandlerCloseKeepsOutputFailures(t *testing.T) {
+	sink := &flushFailingPcapngSink{mockPcapngSink: newMockPcapngSink()}
+	handler, err := NewPcapngHandler(sink, "lo", "", logger.New(&bytes.Buffer{}, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantErr := stderrors.New("flush failed")
+	sink.err = wantErr
+	if err := handler.Close(); !stderrors.Is(err, wantErr) {
+		t.Fatalf("Close error = %v, want %v", err, wantErr)
 	}
 }

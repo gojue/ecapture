@@ -25,7 +25,7 @@ import (
 
 const (
 	perfReorderHelp    = "Order timestamped events across CPUs by kernel time, separately for each perf map"
-	perfReorderLagHelp = "Reordering window in `milliseconds` for --perf-reorder. Zero uses the default."
+	perfReorderLagHelp = "Reordering window in `milliseconds` for --perf-reorder; held-back events are also flushed after this delay when no further events arrive. Zero uses the default."
 )
 
 func bindDecryptFlags(command *cobra.Command, cfg *config.DecryptConfig) {

@@ -26,6 +26,12 @@ entry points:
   They also reset each completed DTLS connection with `SSL_clear()`, retaining
   its session while clearing client random. Subsequent hooks must not emit
   an uninitialized secret event; decoder errors remain fatal.
+- On hosts with native QUIC server support (OpenSSL 3.5 or newer), the Linux
+  OpenSSL keylog suite also exchanges distinct request and response markers
+  over QUIC v1. TShark checks an independent UDP capture twice. Both markers
+  must be absent with an empty keylog and visible with eCapture's NSS file.
+  The suite checks both directions for AES-128-GCM, AES-256-GCM and
+  ChaCha20-Poly1305, including the 48-byte secrets used with SHA-384.
 - Every Linux TLS module exercises repeatable `--output` destinations: labeled
   stdout, JSON Lines files and outgoing TCP. `--stream-listen` accepts WebSocket
   subscribers using the required `ecapture.v2` subprotocol and binary Protobuf v2.

@@ -15,6 +15,7 @@
 package openssl
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -463,5 +464,52 @@ func TestCaptureModeRequiresSeparateNativeFiles(t *testing.T) {
 				t.Fatal("native output did not use its explicit file")
 			}
 		}
+	}
+}
+
+// findInterface returns the first interface whose up state and address count
+// match, or "" when the host has none.
+func findInterface(t *testing.T, up, withAddrs bool) string {
+	t.Helper()
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Skipf("cannot list interfaces: %v", err)
+	}
+	for _, iface := range ifaces {
+		if (iface.Flags&net.FlagUp != 0) != up {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil || (len(addrs) > 0) != withAddrs {
+			continue
+		}
+		return iface.Name
+	}
+	return ""
+}
+
+// TC classifiers attach to the link, so an up interface without any IP
+// address (bridge port, L2-only link) is a valid capture interface.
+func TestConfig_ValidateNetworkInterfaceWithoutAddress(t *testing.T) {
+	ifname := findInterface(t, true, false)
+	if ifname == "" {
+		t.Skip("no up interface without addresses (create one with: ip link add d0 type dummy; ip link set d0 addrgenmode none; ip link set d0 up)")
+	}
+	cfg := NewConfig()
+	cfg.Ifname = ifname
+	if err := cfg.validateNetworkInterface(); err != nil {
+		t.Fatalf("validateNetworkInterface(%s) = %v, want nil", ifname, err)
+	}
+}
+
+func TestConfig_ValidateNetworkInterfaceDown(t *testing.T) {
+	ifname := findInterface(t, false, false)
+	if ifname == "" {
+		t.Skip("no down interface")
+	}
+	cfg := NewConfig()
+	cfg.Ifname = ifname
+	if err := cfg.validateNetworkInterface(); err == nil {
+		t.Fatalf("validateNetworkInterface(%s) accepted a down interface", ifname)
 	}
 }

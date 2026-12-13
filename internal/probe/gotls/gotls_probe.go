@@ -661,6 +661,10 @@ func (d *masterSecretEventDecoder) Decode(_ *ebpf.Map, data []byte) (domain.Even
 	if err := event.DecodeFromBytes(data); err != nil {
 		return nil, err
 	}
+	// Reject malformed lengths before the event is logged or dispatched.
+	if err := event.Validate(); err != nil {
+		return nil, err
+	}
 
 	// Event will be dispatched to registered handlers:
 	// - KeylogHandler: writes master secret to keylog file

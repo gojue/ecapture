@@ -168,6 +168,25 @@ func (c *Config) Bytes() []byte {
 	return b
 }
 
+// libraryCandidatePaths returns the paths searched for a shared library
+// imported by an ELF binary: the Debian-style multiarch directories, then
+// the lib64 directories used by RHEL, Fedora and SUSE, then the generic lib
+// directories.
+func libraryCandidatePaths(lib string) []string {
+	return []string{
+		"/lib/x86_64-linux-gnu/" + lib,
+		"/lib/aarch64-linux-gnu/" + lib,
+		"/usr/lib/x86_64-linux-gnu/" + lib,
+		"/usr/lib/aarch64-linux-gnu/" + lib,
+		"/lib/loongarch64-linux-gnu/" + lib,
+		"/usr/lib/loongarch64-linux-gnu/" + lib,
+		"/lib64/" + lib,
+		"/usr/lib64/" + lib,
+		"/lib/" + lib,
+		"/usr/lib/" + lib,
+	}
+}
+
 // getDynPathByElf finds a shared library path linked by an ELF binary.
 func getDynPathByElf(elfPath, soName string) (string, error) {
 	file, err := elf.Open(elfPath)
@@ -187,17 +206,7 @@ func getDynPathByElf(elfPath, soName string) (string, error) {
 		if strings.Contains(lib, soName) {
 			// Try to find the full path
 			// This is simplified - in production, would need to search library paths
-			possiblePaths := []string{
-				"/lib/x86_64-linux-gnu/" + lib,
-				"/lib/aarch64-linux-gnu/" + lib,
-				"/usr/lib/x86_64-linux-gnu/" + lib,
-				"/usr/lib/aarch64-linux-gnu/" + lib,
-				"/lib/loongarch64-linux-gnu/" + lib,
-				"/usr/lib/loongarch64-linux-gnu/" + lib,
-				"/lib/" + lib,
-				"/usr/lib/" + lib,
-			}
-			for _, path := range possiblePaths {
+			for _, path := range libraryCandidatePaths(lib) {
 				if _, err := os.Stat(path); err == nil {
 					return path, nil
 				}

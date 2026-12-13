@@ -182,6 +182,13 @@ sudo ecapture gnutls -m text --text-source=pcapng --gnutls /path/to/libgnutls.so
 The decryptor waits for TLS secrets that may appear in a DSB after the
 corresponding packets. HTTP/3 over QUIC v1/v2 has GoTLS test fixtures;
 support depends on the TLS backend supplying the required secrets.
+
+For a running native OpenSSL QUIC server, use
+`ecapture tls --model text --text-source pcapng -i <interface>` on the interface
+carrying its UDP traffic. In the OpenSSL 3.5.5 QUIC v1 multistream test, eCapture
+showed the request and response on both streams of each new connection. See
+[Keylog mode](#keylog-mode) for the single-exchange capture limitation.
+
 The following options require text mode with the pcapng source:
 
 | Option | Output / selection |
@@ -254,7 +261,7 @@ This command saves captured network packets and TLS secrets in a pcapng file. Wi
 
 You can specify `-m keylog` or `-m key` together with the `--keylogfile` option. `--keylogfile` must name an explicit local artifact file; there is no default filename.
 
-The captured OpenSSL TLS master secret is saved to `--keylogfile`. You can also enable `tcpdump` capture and then open the file in Wireshark, setting the master secret path to view plaintext packets.
+The NSS keylog contains the TLS 1.2 master secret or TLS 1.3 traffic secrets for each captured connection. For native OpenSSL 3.5.5, the file decrypted both directions of new QUIC v1 connections in a multi-stream HTTP/3 test. A short, single-exchange QUIC server test produced both handshake secrets but missed the first client application traffic secret. An incomplete file cannot decrypt all application traffic.
 
 ```shell
 sudo ecapture tls -m keylog --keylogfile=openssl_keylog.log
