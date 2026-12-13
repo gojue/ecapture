@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/gojue/ecapture/v2/internal/config"
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
 )
@@ -94,8 +96,33 @@ func TestConfig_AutoDetectBytecodeAndroid(t *testing.T) {
 			if got := cfg.autoDetectBytecode(tt.version, "", true); got != tt.want {
 				t.Errorf("autoDetectBytecode(%q, ..., true) = %q, want %q", tt.version, got, tt.want)
 			}
+			if tt.androidVer != "" {
+				require.NoError(t, cfg.getSslBpfFile("", cfg.SslVersion))
+				require.Equal(t, tt.want, cfg.SslBpfFile, "repeated detection must keep the Android version")
+			}
 		})
 	}
+}
+
+func TestAndroidSystemLibCopy(t *testing.T) {
+	dir := t.TempDir()
+	cfg := NewConfig()
+	cfg.TextSource = handlers.TextSourcePcapng
+	cfg.OpensslPath = filepath.Join(dir, "conscrypt.so")
+	require.NoError(t, os.WriteFile(cfg.OpensslPath, []byte("libssl"), 0600))
+	require.False(t, cfg.useAndroidSystemLib(), "explicit library selection")
+	cfg.androidSystemLib = filepath.Join(dir, "system.so")
+	require.False(t, cfg.useAndroidSystemLib(), "missing system library")
+	require.NoError(t, os.Link(cfg.OpensslPath, cfg.androidSystemLib))
+	require.False(t, cfg.useAndroidSystemLib(), "same inode")
+
+	cfg.androidSystemLib = filepath.Join(dir, "copy.so")
+	require.NoError(t, os.WriteFile(cfg.androidSystemLib, []byte("other!"), 0600))
+	require.False(t, cfg.useAndroidSystemLib(), "equal size but different library")
+	require.NoError(t, os.WriteFile(cfg.androidSystemLib, []byte("libssl"), 0600))
+	require.True(t, cfg.useAndroidSystemLib(), "identical copy on a separate inode")
+	cfg.CaptureMode = handlers.ModePcapng
+	require.False(t, cfg.useAndroidSystemLib(), "native pcapng retains its original scope")
 }
 
 func TestConfig_Bytes(t *testing.T) {

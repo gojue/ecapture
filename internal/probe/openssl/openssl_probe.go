@@ -431,14 +431,22 @@ func (p *Probe) setupManagerPcapNG() error {
 	// Add master secret extraction
 	p.Logger().Info().Strs("keylog_hook_funcs", p.config.MasterHookFuncs).Msg("Configuring master secret extraction probes for pcapNG mode")
 	if p.config.IsBoringSSL && p.config.BoringSSLKeylogAddr != 0 {
-		probes = append(probes, &manager.Probe{
+		keylog := &manager.Probe{
 			Section:          "uprobe/bssl_keylog",
 			EbpfFuncName:     "uprobe_bssl_keylog",
 			AttachToFuncName: "ssl_log_secret",
 			BinaryPath:       opensslPath,
 			UID:              "uprobe_bssl_keylog",
 			UAddress:         p.config.BoringSSLKeylogAddr,
-		})
+		}
+		probes = append(probes, keylog)
+		if p.config.useAndroidSystemLib() {
+			system := keylog.Copy()
+			system.UID += "_system"
+			system.BinaryPath = p.config.androidSystemLib
+			probes = append(probes, system)
+			p.Logger().Info().Str("openssl_path", system.BinaryPath).Msg("Also using the Android system copy of libssl")
+		}
 	} else if p.config.IsBoringSSL {
 		if p.config.boringSSLKeylogErr != "" {
 			p.Logger().Warn().Str("reason", p.config.boringSSLKeylogErr).

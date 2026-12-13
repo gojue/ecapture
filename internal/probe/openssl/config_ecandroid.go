@@ -29,6 +29,8 @@ const (
 	DefaultLibcPath = "/apex/com.android.runtime/lib64/bionic/libc.so"
 	BuildPropPath   = "/system/build.prop"
 	ReleasePrefix   = "ro.build.version.release="
+	conscryptLibSSL = "/apex/com.android.conscrypt/lib64/libssl.so"
+	systemLibSSL    = "/system/lib64/libssl.so"
 )
 
 // Android-specific version of detectOpenSSL
@@ -43,15 +45,18 @@ func (c *Config) detectOpenSSL() error {
 
 	// Android-specific paths for BoringSSL
 	androidPaths := []string{
-		"/apex/com.android.conscrypt/lib64/libssl.so",
+		conscryptLibSSL,
 		"/apex/com.android.conscrypt/lib/libssl.so",
-		"/system/lib64/libssl.so",
+		systemLibSSL,
 		"/system/lib/libssl.so",
 	}
 
 	for _, path := range androidPaths {
 		if _, err := os.Stat(path); err == nil {
 			c.OpensslPath = path
+			if path == conscryptLibSSL {
+				c.androidSystemLib = systemLibSSL
+			}
 			return nil
 		}
 	}
@@ -83,7 +88,7 @@ func detectAndroidVersion() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
