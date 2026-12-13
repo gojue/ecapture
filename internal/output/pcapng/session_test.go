@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
+	"github.com/rs/zerolog"
 
 	lger "github.com/gojue/ecapture/v2/internal/logger"
 	"github.com/gojue/ecapture/v2/internal/output/writers"
@@ -511,7 +513,7 @@ func TestSessionStopsOnFirstFailure(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			if sink.writes.Load() != writes || !errors.Is(s.serveErr, root) || len(s.pendingPackets) != 0 || len(s.pendingKeylogs) != 0 || len(s.tcPackets) != 0 {
+			if sink.writes.Load() != writes || !errors.Is(s.serveErr, root) || len(s.pendingPackets) != 0 || len(s.pendingKeylogs) != 0 || len(s.tcPackets) != 0 || s.queuedPacketBytes != 0 {
 				t.Fatal("failed stream retained or retried output")
 			}
 			if logs.Len() != 0 {
@@ -632,5 +634,524 @@ func TestSubscriptionQueueLimitIncludesEncoderBatch(t *testing.T) {
 	}
 	if session.bufferedBytes != 0 {
 		t.Fatalf("reservation retained after encoding: %d", session.bufferedBytes)
+	}
+}
+
+// stallingSink blocks every Write once armed until release is closed, standing
+// in for a FIFO/TCP reader or decryption consumer that stopped reading.
+type stallingSink struct {
+	mu      sync.Mutex
+	data    bytes.Buffer
+	discard bool // count bytes only, for captures too large to keep
+	written atomic.Int64
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newStallingSink() *stallingSink {
+	return &stallingSink{entered: make(chan struct{}, 1), release: make(chan struct{})}
+}
+
+func (s *stallingSink) Name() string { return "stalling" }
+func (s *stallingSink) Write(p []byte) (int, error) {
+	if s.armed.Load() {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+		<-s.release
+	}
+	s.written.Add(int64(len(p)))
+	if s.discard {
+		return len(p), nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data.Write(p)
+}
+func (s *stallingSink) Flush() error { return nil }
+func (s *stallingSink) Close() error { return nil }
+func (s *stallingSink) Bytes() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.data.Bytes())
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func countPcapngBlocks(t *testing.T, data []byte) (packets, dsbs int) {
+	t.Helper()
+	blockTypes, err := parsePcapngBlockTypes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blockType := range blockTypes {
+		switch blockType {
+		case 0x00000006:
+			packets++
+		case 0x0000000a:
+			dsbs++
+		}
+	}
+	return packets, dsbs
+}
+
+func setCaptureQueueBytes(s *Session, limit int) {
+	s.queueMu.Lock()
+	s.captureQueueBytes = limit
+	s.queueMu.Unlock()
+}
+
+func TestCaptureSessionsUseBoundedQueue(t *testing.T) {
+	sink := writers.NewIOWriterAdapter(&bytes.Buffer{}, "memory")
+	logger := lger.New(io.Discard, false)
+	local, err := NewSession(sink, 65535, "lo", "", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowLatency, err := NewLowLatencySession(sink, 65535, "lo", "", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscription, err := NewSubscriptionSession(sink, 65535, "lo", "", logger, 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.captureQueueBytes != defaultCaptureQueueBytes || lowLatency.captureQueueBytes != defaultCaptureQueueBytes {
+		t.Fatal("local capture session queue is unbounded")
+	}
+	if subscription.captureQueueBytes != 0 {
+		t.Fatal("subscription session must keep its strict ErrQueueFull bound")
+	}
+	for _, s := range []*Session{local, lowLatency, subscription} {
+		_ = s.Close()
+	}
+}
+
+// A consumer that stops reading must not make the session retain packets
+// without limit. New packets are dropped and counted, DSBs are still
+// accepted, and the accounting returns to zero once the sink drains.
+func TestCaptureSessionDropsPacketsWhenSinkStalls(t *testing.T) {
+	sink := newStallingSink()
+	var logs syncBuffer
+	s, err := NewLowLatencySession(sink, 65535, "lo", "", lger.NewFromZerolog(zerolog.New(&logs)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const packetSize = 64
+	const charge = packetSize + packetOverhead
+	const capacity = 50
+	setCaptureQueueBytes(s, capacity*charge+charge/2)
+
+	sink.armed.Store(true)
+	if err := s.WritePacket(make([]byte, packetSize), time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	<-sink.entered // the run loop is now blocked in the sink with an empty queue
+
+	const producers, perProducer = 8, 100
+	start := time.Now()
+	var wg sync.WaitGroup
+	for p := range producers {
+		wg.Go(func() {
+			packet := make([]byte, packetSize)
+			for i := range perProducer {
+				if err := s.WritePacket(packet, time.Unix(2, int64(p*perProducer+i))); err != nil {
+					t.Errorf("WritePacket on a full queue = %v, want a silent drop", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	if err := s.WriteKeyLog([]byte("CLIENT_RANDOM 00 11\n")); err != nil {
+		t.Fatalf("WriteKeyLog on a full packet queue = %v; DSBs must not be dropped", err)
+	}
+
+	s.queueMu.Lock()
+	queued, pending := s.queuedPacketBytes, len(s.pendingPackets)
+	s.queueMu.Unlock()
+	if queued > s.captureQueueBytes || pending != capacity {
+		t.Fatalf("stalled queue holds %d packets / %d bytes, want %d packets within %d bytes", pending, queued, capacity, s.captureQueueBytes)
+	}
+	const offered = producers * perProducer
+	if got := s.DroppedPackets(); got != offered-capacity {
+		t.Fatalf("DroppedPackets() = %d, want %d", got, offered-capacity)
+	}
+	warnings := strings.Count(logs.String(), "pcapng packet queue full")
+	if warnings < 1 || warnings > 1+int(elapsed/dropLogInterval) {
+		t.Fatalf("queue-full warning logged %d times in %v; want one per %v", warnings, elapsed, dropLogInterval)
+	}
+
+	close(sink.release)
+	// Every accepted packet is written, yet the capture is partial: Close
+	// must say so once, and keep saying so when it is called again.
+	closeErr := s.Close()
+	assertIncompleteCapture(t, closeErr, offered-capacity)
+	if again := s.Close(); again == nil || again.Error() != closeErr.Error() {
+		t.Fatalf("repeated Close = %v, want %v", again, closeErr)
+	}
+	packets, dsbs := countPcapngBlocks(t, sink.Bytes())
+	if packets != 1+capacity || dsbs != 1 {
+		t.Fatalf("pcapng holds %d packets and %d DSBs, want %d and 1", packets, dsbs, 1+capacity)
+	}
+	if s.queuedPacketBytes != 0 {
+		t.Fatalf("queue accounting leaked %d bytes", s.queuedPacketBytes)
+	}
+	if strings.Count(logs.String(), "pcapng capture is incomplete") != 1 || !strings.Contains(logs.String(), fmt.Sprintf(`"total_dropped":%d`, offered-capacity)) {
+		t.Fatalf("Close did not log one summary of the dropped packets: %s", logs.String())
+	}
+	if got := strings.Count(logs.String(), `"level":"error"`); got != 0 {
+		t.Fatalf("dropped packets logged %d errors, want only warnings: %s", got, logs.String())
+	}
+}
+
+func assertIncompleteCapture(t *testing.T, err error, dropped int) {
+	t.Helper()
+	if !errors.Is(err, ErrIncompleteCapture) || !strings.Contains(err.Error(), fmt.Sprintf("dropped %d packets", dropped)) {
+		t.Fatalf("Close = %v, want ErrIncompleteCapture reporting %d dropped packets", err, dropped)
+	}
+	if IsEmptyCapture(err) {
+		t.Fatalf("incomplete capture %v would be downgraded as an empty capture", err)
+	}
+}
+
+// The default session holds packets for the DSB grace period. Those held
+// packets count against the bound, and a drained queue accepts packets again.
+func TestCaptureSessionBoundIncludesGracePeriodBatch(t *testing.T) {
+	var output bytes.Buffer
+	s, err := NewSession(writers.NewIOWriterAdapter(&output, "memory"), 65535, "lo", "", lger.New(io.Discard, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const packetSize = 100
+	const capacity = 20
+	setCaptureQueueBytes(s, capacity*(packetSize+packetOverhead))
+	packet := make([]byte, packetSize)
+	for i := range capacity + 5 {
+		if err := s.WritePacket(packet, time.Unix(3, int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.DroppedPackets(); got != 5 {
+		t.Fatalf("DroppedPackets() = %d, want 5", got)
+	}
+	// Flush encodes the held batch and releases its charge.
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WritePacket(packet, time.Unix(4, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.DroppedPackets(); got != 5 {
+		t.Fatalf("drained queue still dropped packets: %d", got)
+	}
+	assertIncompleteCapture(t, s.Close(), 5)
+	if packets, _ := countPcapngBlocks(t, output.Bytes()); packets != capacity+1 {
+		t.Fatalf("pcapng holds %d packets, want %d", packets, capacity+1)
+	}
+}
+
+// A session whose every packet was dropped also encoded nothing. The
+// empty-capture notice joined to that result must not let an owner downgrade
+// it, and a failed stream keeps both its own error and the drop summary.
+func TestIncompleteCaptureIsNeverDowngraded(t *testing.T) {
+	s, err := NewSession(writers.NewIOWriterAdapter(&bytes.Buffer{}, "memory"), 65535, "lo", "", lger.New(io.Discard, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setCaptureQueueBytes(s, packetOverhead)
+	for i := range 3 {
+		if err := s.WritePacket(make([]byte, 60), time.Unix(5, int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	closeErr := s.Close()
+	assertIncompleteCapture(t, closeErr, 3)
+	if !strings.Contains(closeErr.Error(), "nothing captured") {
+		t.Fatalf("Close = %v, want the empty-capture notice kept alongside the drops", closeErr)
+	}
+
+	writeErr := errors.New("sink failed")
+	sink := &failingSessionSink{root: writeErr, flushOnly: true}
+	failed, err := NewLowLatencySession(sink, 65535, "lo", "", lger.New(io.Discard, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := failed.WritePacket(make([]byte, 60), time.Unix(6, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := failed.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	setCaptureQueueBytes(failed, packetOverhead)
+	if err := failed.WritePacket(make([]byte, 60), time.Unix(6, 1)); err != nil {
+		t.Fatal(err)
+	}
+	sink.fail.Store(true)
+	closeErr = failed.Close()
+	if !errors.Is(closeErr, writeErr) {
+		t.Fatalf("Close = %v, want the stream failure %v", closeErr, writeErr)
+	}
+	assertIncompleteCapture(t, closeErr, 1)
+}
+
+func nonNilPackets(packets []*TcPacket) (count int) {
+	for _, packet := range packets {
+		if packet != nil {
+			count++
+		}
+	}
+	return count
+}
+
+// The batch slice is reused, so a processed packet stays reachable through
+// its backing array unless it is cleared. A packet must be dropped from the
+// batch as soon as its charge is released: while a sink blocks in the middle
+// of a batch the freed capacity fills with new packets, and keeping the
+// written ones too would retain up to twice the bound.
+func TestCaptureSessionReleasesProcessedPackets(t *testing.T) {
+	// The serving goroutine is not started: savePcapng runs here.
+	sink := newStallingSink()
+	encoder, err := pcapgo.NewNgWriter(sink, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{encoder: encoder, sink: sink, queueReady: make(chan struct{}, 1), captureQueueBytes: 1 << 20}
+	const batch, packetSize = 400, 64
+	const charge = packetSize + packetOverhead
+	for i := range batch {
+		if err := s.WritePacket(make([]byte, packetSize), time.Unix(7, int64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.tcPackets, _ = s.takePendingData()
+	held := s.tcPackets[:batch]
+
+	sink.armed.Store(true)
+	saved := make(chan error, 1)
+	go func() {
+		_, err := s.savePcapng()
+		saved <- err
+	}()
+	<-sink.entered // blocked in the sink with part of the batch encoded
+	s.queueMu.Lock()
+	charged := s.queuedPacketBytes / charge
+	s.queueMu.Unlock()
+	if charged == 0 || charged == batch {
+		t.Fatalf("sink blocked with %d of %d packets charged; want a partly written batch", charged, batch)
+	}
+	// The packet being written when the sink blocked is still charged.
+	if got := nonNilPackets(held); got != charged {
+		t.Fatalf("batch retains %d packets while %d are charged", got, charged)
+	}
+	close(sink.release)
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	if got := nonNilPackets(held); got != 0 || s.queuedPacketBytes != 0 {
+		t.Fatalf("written batch retains %d packets and %d charged bytes", got, s.queuedPacketBytes)
+	}
+
+	// The serving loop reuses the batch after the grace-period flush and
+	// after an explicit Flush.
+	synctest.Test(t, func(t *testing.T) {
+		running, err := NewSession(writers.NewIOWriterAdapter(io.Discard, "discard"), 65535, "lo", "", lger.New(io.Discard, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for round, flush := range []func() error{
+			func() error { time.Sleep(dsbGracePeriod + pcapFlushInterval); return running.Flush() },
+			running.Flush,
+		} {
+			for i := range batch {
+				if err := running.WritePacket(make([]byte, packetSize), time.Unix(8, int64(i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Flush answers from the serving goroutine, which orders this
+			// read after its writes to the batch.
+			if err := flush(); err != nil {
+				t.Fatal(err)
+			}
+			reused := running.tcPackets[:cap(running.tcPackets)]
+			if len(running.tcPackets) != 0 || cap(running.tcPackets) < batch || nonNilPackets(reused) != 0 {
+				t.Fatalf("round %d: reused batch (len %d, cap %d) retains %d packets", round, len(running.tcPackets), cap(running.tcPackets), nonNilPackets(reused))
+			}
+		}
+		if err := running.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A burst that fits is held for the DSB grace period and then written
+// completely: nothing is dropped and Close succeeds.
+func TestCaptureSessionBurstWithinGracePeriodSucceeds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sink := newStallingSink()
+		s, err := NewSession(sink, 65535, "lo", "", lger.New(io.Discard, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const packetSize, burst = 1514, 100
+		const charge = packetSize + packetOverhead
+		setCaptureQueueBytes(s, burst*charge+charge/2)
+		header := sink.written.Load()
+		packet := make([]byte, packetSize)
+		for round := range 2 {
+			for i := range burst {
+				if err := s.WritePacket(packet, time.Unix(int64(9+round), int64(i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(dsbGracePeriod - time.Millisecond)
+			synctest.Wait()
+			s.queueMu.Lock()
+			queued := s.queuedPacketBytes
+			s.queueMu.Unlock()
+			if queued != burst*charge || sink.written.Load() != header {
+				t.Fatalf("round %d: %d bytes charged and %d bytes written during the grace period, want %d and 0", round, queued, sink.written.Load()-header, burst*charge)
+			}
+			time.Sleep(pcapFlushInterval + time.Millisecond)
+			synctest.Wait()
+			s.queueMu.Lock()
+			queued = s.queuedPacketBytes
+			s.queueMu.Unlock()
+			if queued != 0 || sink.written.Load() == header {
+				t.Fatalf("round %d: %d bytes still charged after the grace period", round, queued)
+			}
+			header = sink.written.Load()
+		}
+		if got := s.DroppedPackets(); got != 0 {
+			t.Fatalf("DroppedPackets() = %d, want 0", got)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close = %v, want success", err)
+		}
+		if packets, _ := countPcapngBlocks(t, sink.Bytes()); packets != 2*burst {
+			t.Fatalf("pcapng holds %d packets, want %d", packets, 2*burst)
+		}
+	})
+}
+
+func retainedHeap() int64 {
+	runtime.GC()
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return int64(stats.HeapAlloc)
+}
+
+// The production 256 MiB bound, for the native session (three-second DSB
+// grace period) and the low-latency session feeding the decryption SDK: a
+// burst that fits is written without loss, and a sink that stops reading
+// makes the session drop packets instead of retaining more than the bound.
+func TestCaptureQueueDefaultLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("allocates the 256 MiB production queue")
+	}
+	const packetSize = 1514
+	const charge = packetSize + packetOverhead
+	const capacity = defaultCaptureQueueBytes / charge
+	const burst = capacity / 2
+	const offered = 2 * capacity
+	for name, newSession := range map[string]func(writers.ByteSink, uint32, string, string, *lger.Logger) (*Session, error){
+		"native": NewSession, "low-latency": NewLowLatencySession,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := retainedHeap()
+				sink := newStallingSink()
+				sink.discard = true
+				var logs syncBuffer
+				s, err := newSession(sink, 65535, "lo", "", lger.NewFromZerolog(zerolog.New(&logs)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				packet := make([]byte, packetSize)
+				write := func(count int) {
+					t.Helper()
+					for i := range count {
+						if err := s.WritePacket(packet, time.Unix(10, int64(i))); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				charged := func() int {
+					s.queueMu.Lock()
+					defer s.queueMu.Unlock()
+					return s.queuedPacketBytes
+				}
+
+				// A normal burst: half the bound, inside one grace period.
+				header := sink.written.Load()
+				write(burst)
+				synctest.Wait()
+				if name == "native" {
+					if charged() != burst*charge || sink.written.Load() != header {
+						t.Fatalf("grace period holds %d bytes with %d written, want %d and 0", charged(), sink.written.Load()-header, burst*charge)
+					}
+				}
+				burstHeap := retainedHeap() - base
+				time.Sleep(dsbGracePeriod + pcapFlushInterval)
+				synctest.Wait()
+				if charged() != 0 || s.DroppedPackets() != 0 {
+					t.Fatalf("burst left %d bytes charged and %d packets dropped", charged(), s.DroppedPackets())
+				}
+				drainedHeap := retainedHeap() - base
+
+				// A sustained slow output: the sink stops reading while twice
+				// the bound arrives.
+				sink.armed.Store(true)
+				write(1)
+				<-sink.entered
+				write(offered)
+				synctest.Wait()
+				if got := charged(); got > defaultCaptureQueueBytes || got != capacity*charge {
+					t.Fatalf("stalled queue charges %d bytes, want %d within %d", got, capacity*charge, defaultCaptureQueueBytes)
+				}
+				dropped := s.DroppedPackets()
+				if dropped != offered-capacity {
+					t.Fatalf("DroppedPackets() = %d, want %d", dropped, offered-capacity)
+				}
+				stalledHeap := retainedHeap() - base
+				// Allocation size classes and the batch slices add a little
+				// to the charged bytes; an unbounded queue would retain twice
+				// the bound here.
+				if stalledHeap > defaultCaptureQueueBytes+defaultCaptureQueueBytes/8 {
+					t.Fatalf("stalled session retains %d heap bytes for a %d-byte bound", stalledHeap, defaultCaptureQueueBytes)
+				}
+
+				close(sink.release)
+				closeErr := s.Close()
+				assertIncompleteCapture(t, closeErr, offered-capacity)
+				if s.packetCount != burst+1+capacity {
+					t.Fatalf("session wrote %d packets, want %d", s.packetCount, burst+1+capacity)
+				}
+				if got := strings.Count(logs.String(), `"level":"error"`); got != 0 {
+					t.Fatalf("dropped packets logged %d errors", got)
+				}
+				t.Logf("%s: burst %d packets (%d MiB charged) retained %d MiB heap, 0 dropped, %d MiB after flush; stalled sink: offered %d, dropped %d, charged %d MiB, retained %d MiB heap, %d queue-full warnings; Close: %v",
+					name, burst, burst*charge>>20, burstHeap>>20, drainedHeap>>20, offered, dropped, capacity*charge>>20, stalledHeap>>20,
+					strings.Count(logs.String(), "pcapng packet queue full"), closeErr)
+			})
+		})
 	}
 }
