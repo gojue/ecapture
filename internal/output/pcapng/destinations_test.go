@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 	"golang.org/x/net/websocket"
 
@@ -179,8 +180,12 @@ func assertPcapngPacketAndDSB(t *testing.T, data []byte) {
 	if err != nil {
 		t.Fatalf("invalid pcapng stream: %v", err)
 	}
-	if _, _, err = reader.ReadPacketData(); err != nil {
+	_, ci, err := reader.ReadPacketData()
+	if err != nil {
 		t.Fatalf("pcapng packet read failed: %v", err)
+	}
+	if reader.NInterfaces() != 1 || ci.InterfaceIndex != 0 || reader.LinkType() != layers.LinkTypeEthernet {
+		t.Fatalf("unexpected loopback capture: %d interfaces, index %d, link %v", reader.NInterfaces(), ci.InterfaceIndex, reader.LinkType())
 	}
 	blockTypes, err := parsePcapngBlockTypes(data)
 	if err != nil {

@@ -164,6 +164,10 @@ flags are removed without compatibility aliases. See the
 select a capture interface when `-i` is omitted. All three accept `--text-source hook`
 for function-hook capture. GoTLS still requires `--elfpath` to identify the target binary.
 
+For raw IP traffic on a VPN or cellular interface, select it explicitly with
+`-i tun0` or `-i rmnet_data3`. Both live decryption and saved pcapng files use
+the interface's link type. Automatic selection still considers only Ethernet interfaces.
+
 Use `-m text --text-source=pcapng` with `tls`, `gotls`, or `gnutls` to reconstruct complete
 HTTP/1.1 and HTTP/2 messages from the captured network stream. Each message
 includes direction, timestamp, IP/port tuple, connection identity, and an

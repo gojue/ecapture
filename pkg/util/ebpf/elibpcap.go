@@ -7,10 +7,11 @@ import (
 
 	"github.com/cilium/ebpf"
 	manager "github.com/gojue/ebpfmanager"
+	"github.com/google/gopacket/layers"
 	"github.com/jschwinger233/elibpcap"
 )
 
-func injectPcapFilter(progSpec *ebpf.ProgramSpec, pcapFilter string) (*ebpf.ProgramSpec, error) {
+func injectPcapFilter(progSpec *ebpf.ProgramSpec, pcapFilter string, l2 bool) (*ebpf.ProgramSpec, error) {
 	if pcapFilter == "" {
 		return progSpec, nil
 	}
@@ -18,8 +19,7 @@ func injectPcapFilter(progSpec *ebpf.ProgramSpec, pcapFilter string) (*ebpf.Prog
 	var err error
 	progSpec.Instructions, err = elibpcap.Inject(pcapFilter, progSpec.Instructions, elibpcap.Options{
 		AtBpf2Bpf: "filter_pcap_ebpf_l2",
-		//DirectRead: true,
-		L2Skb: true,
+		L2Skb:     l2,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to inject pcap filter: %w", err)
@@ -28,8 +28,13 @@ func injectPcapFilter(progSpec *ebpf.ProgramSpec, pcapFilter string) (*ebpf.Prog
 	return progSpec, nil
 }
 
-// PrepareInsnPatchers prepares instruction patcher functions for the given eBPF functions and pcap filter.
-func PrepareInsnPatchers(m *manager.Manager, ebpfFuncs []string, pcapFilter string) []manager.InstructionPatcherFunc {
+// PrepareInsnPatchers retains the Ethernet default for existing callers.
+func PrepareInsnPatchers(_ *manager.Manager, ebpfFuncs []string, pcapFilter string) []manager.InstructionPatcherFunc {
+	return PrepareInsnPatchersForLinkType(ebpfFuncs, pcapFilter, layers.LinkTypeEthernet)
+}
+
+// PrepareInsnPatchersForLinkType compiles filters for the framing exposed by TC.
+func PrepareInsnPatchersForLinkType(ebpfFuncs []string, pcapFilter string, link layers.LinkType) []manager.InstructionPatcherFunc {
 	preparePatcher := func(ebpfFunc string) manager.InstructionPatcherFunc {
 		return func(m *manager.Manager) error {
 			progSpecs, ok, err := m.GetProgramSpec(manager.ProbeIdentificationPair{EbpfFuncName: ebpfFunc})
@@ -38,7 +43,7 @@ func PrepareInsnPatchers(m *manager.Manager, ebpfFuncs []string, pcapFilter stri
 			}
 
 			for _, progSpec := range progSpecs {
-				_, err = injectPcapFilter(progSpec, pcapFilter)
+				_, err = injectPcapFilter(progSpec, pcapFilter, link == layers.LinkTypeEthernet)
 				if err != nil {
 					return fmt.Errorf("failed to inject pcap filter for %s: %w", ebpfFunc, err)
 				}

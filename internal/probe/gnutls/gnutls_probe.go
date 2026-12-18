@@ -101,7 +101,9 @@ func (p *Probe) Start(ctx context.Context) error {
 	if err := p.setupManager(); err != nil {
 		return err
 	}
-	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), p.getManagerOptions()); err != nil {
+	opts := p.getManagerOptions()
+	base.ConfigureTC(p.bpfManager, &opts, p.config.PcapFilter)
+	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), opts); err != nil {
 		return errors.NewEBPFLoadError("gnutls manager init", err)
 	}
 	if err := p.bpfManager.Start(); err != nil {
@@ -182,10 +184,6 @@ func (p *Probe) setupManager() error {
 	case handlers.ModeText:
 		if p.config.TextSource == handlers.TextSourcePcapng {
 			err = p.setupManagerPcapNG()
-			if err == nil && p.config.PcapFilter != "" {
-				functions := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-				p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(p.bpfManager, functions, p.config.PcapFilter)
-			}
 		} else {
 			err = p.setupManagerText()
 		}
@@ -193,11 +191,6 @@ func (p *Probe) setupManager() error {
 		err = p.setupManagerKeylog()
 	case handlers.ModePcap, handlers.ModePcapng:
 		err = p.setupManagerPcapNG()
-		if err == nil && p.config.PcapFilter != "" {
-			functions := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-			p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(
-				p.bpfManager, functions, p.config.PcapFilter)
-		}
 	default:
 		err = errors.NewConfigurationError(
 			fmt.Sprintf("unsupported GnuTLS capture mode: %s", p.config.CaptureMode), nil)

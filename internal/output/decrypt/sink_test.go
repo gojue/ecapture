@@ -738,11 +738,17 @@ func (c recordingTLSConn) Write(p []byte) (int, error) {
 }
 
 func TestSinkRealSDKMixedConnections(t *testing.T) {
+	for _, link := range []layers.LinkType{layers.LinkTypeEthernet, layers.LinkTypeRaw} {
+		t.Run(link.String(), func(t *testing.T) { testSinkRealSDKMixedConnections(t, link) })
+	}
+}
+
+func testSinkRealSDKMixedConnections(t *testing.T, link layers.LinkType) {
 	certServer := httptest.NewTLSServer(nil)
 	certs := certServer.TLS.Certificates
 	certServer.Close()
 	var capture bytes.Buffer
-	encoder, err := pcapgo.NewNgWriter(&capture, layers.LinkTypeEthernet)
+	encoder, err := pcapgo.NewNgWriter(&capture, link)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,14 +767,23 @@ func TestSinkRealSDKMixedConnections(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		ethernet := &layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2}, EthernetType: layers.EthernetTypeIPv4}
+		frame := []gopacket.SerializableLayer{ip, tcp, gopacket.Payload(payload)}
+		if link == layers.LinkTypeEthernet {
+			ethernet := &layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2}, EthernetType: layers.EthernetTypeIPv4}
+			frame = append([]gopacket.SerializableLayer{ethernet}, frame...)
+		}
 		buf := gopacket.NewSerializeBuffer()
-		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ethernet, ip, tcp, gopacket.Payload(payload)); err != nil {
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, frame...); err != nil {
 			t.Error(err)
 			return
 		}
 		timestamp = timestamp.Add(time.Millisecond)
-		if err := encoder.WritePacket(gopacket.CaptureInfo{Timestamp: timestamp, CaptureLength: len(buf.Bytes()), Length: len(buf.Bytes())}, buf.Bytes()); err != nil {
+		data := buf.Bytes()
+		if !syn && !reverse {
+			// Client send context, as appended by Session.WritePacketWithProcess.
+			data = append(data, 0xcc, 0x0c, 0x4c, 0xfc, 0, 0, 0, 42, 4, 't', 'o', 'o', 'l', 1, 1, 0, 0, 0, 0)
+		}
+		if err := encoder.WritePacket(gopacket.CaptureInfo{Timestamp: timestamp, CaptureLength: len(data), Length: len(data)}, data); err != nil {
 			t.Error(err)
 		}
 	}
@@ -844,6 +859,9 @@ func TestSinkRealSDKMixedConnections(t *testing.T) {
 			t.Fatal(err)
 		}
 		if bytes.Count(data, []byte(hex.EncodeToString([]byte("healthy-response")))) >= 2 {
+			if bytes.Count(data, []byte(` pid=42 pname="tool" `)) < 2 || bytes.Contains(data, []byte(" pid=0 ")) {
+				t.Fatal("live decryption lost client process attribution")
+			}
 			break
 		}
 		if time.Now().After(deadline) {

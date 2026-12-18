@@ -163,6 +163,10 @@ keylog/pcapng 模式的 **output 文件仅包含运行日志**，TCP 仍包含�
 `tls`、`gotls` 和 `gnutls` 的 text 数据源均默认为 `pcapng`，省略 `-i` 时自动选择抓包网卡。
 三个模块均可通过 `--text-source hook` 使用函数 hook；GoTLS 仍需 `--elfpath` 指定目标程序。
 
+自动选卡仅考虑以太网接口。采集 VPN 或蜂窝网络的原始 IP 流量时，请用
+`-i tun0` 或 `-i rmnet_data3` 显式指定实际网卡。实时解密和保存的 pcapng
+文件都会使用该网卡的链路类型。
+
 `tls`、`gotls`、`gnutls` 均可使用 `-m text --text-source=pcapng`。输出按完整 HTTP/1.1 或
 HTTP/2 请求/响应划分，包含方向、时间、源和目标 IP/端口、连接标识及 HTTP/2
 流标识。`host` 优先取 HTTP `Host`，其次取 HTTP/2 `:authority`；两者都没有时

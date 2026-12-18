@@ -28,6 +28,9 @@
         _val;                                              \
     })
 
+// Set for interfaces whose TC data starts directly at the IP header.
+const volatile u32 if_is_l3 = 0;
+
 struct skb_data_event_t {
     uint64_t ts;
     u32 pid;
@@ -150,12 +153,20 @@ static __always_inline int capture_packets(struct __sk_buff *skb, bool is_ingres
     unsigned char *data_start = (void *)(long)skb->data;
     unsigned char *data_end = (void *)(long)skb->data_end;
 
-    // packet length check
-    if (data_start + sizeof(struct ethhdr) + sizeof(struct iphdr) > data_end) 
-    {
-        return TC_ACT_OK;
+    u32 l3_off = 0;
+    u16 proto;
+    if (if_is_l3) {
+        if (data_start + sizeof(struct iphdr) > data_end) return TC_ACT_OK;
+        u8 version = data_start[0] >> 4;
+        if (version != 4 && version != 6) return TC_ACT_OK;
+        proto = version == 4 ? bpf_htons(ETH_P_IP) : bpf_htons(ETH_P_IPV6);
+    } else {
+        l3_off = sizeof(struct ethhdr);
+        if (data_start + l3_off + sizeof(struct iphdr) > data_end) return TC_ACT_OK;
+        proto = ((struct ethhdr *)data_start)->h_proto;
     }
-    // filter L2/L3/L4 packet, include arp
+
+    // The injected filter uses the same link type as the capture interface.
     if (less52 != 1) {
         if (!filter_pcap_l2(skb, data_start, data_end))
             return TC_ACT_OK;
@@ -165,16 +176,14 @@ static __always_inline int capture_packets(struct __sk_buff *skb, bool is_ingres
     struct net_ctx_t *net_ctx = NULL;
     u32 process_endpoint = 1;
     bool tcp_syn = false;
-    // Ethernet headers
-    struct ethhdr *eth = (struct ethhdr *)data_start;
-    if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
-        // IPv6 packect
-        uint32_t l4_hdr_off = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+    if (proto == bpf_htons(ETH_P_IPV6)) {
+        // IPv6 packet
+        uint32_t l4_hdr_off = l3_off + sizeof(struct ipv6hdr);
         if (!skb_revalidate_data(skb, &data_start, &data_end, l4_hdr_off)) {
             return TC_ACT_OK;
         }
 
-        struct ipv6hdr *iph = (struct ipv6hdr *)(data_start + sizeof(struct ethhdr));
+        struct ipv6hdr *iph = (struct ipv6hdr *)(data_start + l3_off);
         if (iph->nexthdr != IPPROTO_TCP && iph->nexthdr != IPPROTO_UDP && iph->nexthdr != IPPROTO_ICMPV6) {
             return TC_ACT_OK;
         }
@@ -217,20 +226,20 @@ static __always_inline int capture_packets(struct __sk_buff *skb, bool is_ingres
             process_endpoint = 2;
             net_ctx = bpf_map_lookup_elem(&network_map, &conn_id);
         }
-    } else if (eth->h_proto == bpf_htons(ETH_P_IP)) {
-        // IPv4 packect
-        uint32_t l4_hdr_off = sizeof(struct ethhdr) + sizeof(struct iphdr);
+    } else if (proto == bpf_htons(ETH_P_IP)) {
+        // IPv4 packet
+        uint32_t l4_hdr_off = l3_off + sizeof(struct iphdr);
         if (!skb_revalidate_data(skb, &data_start, &data_end, l4_hdr_off)) {
             return TC_ACT_OK;
         }
         // IP headers
-        struct iphdr *iph = (struct iphdr *)(data_start + sizeof(struct ethhdr));
+        struct iphdr *iph = (struct iphdr *)(data_start + l3_off);
         // filter out non-TCP packets
         if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP && iph->protocol != IPPROTO_ICMP) {
             return TC_ACT_OK;
         }
 
-        l4_hdr_off = sizeof(struct ethhdr) + iph->ihl * 4;
+        l4_hdr_off = l3_off + iph->ihl * 4;
         if (iph->ihl < 5 || (bpf_ntohs(iph->frag_off) & 0x3fff)) goto emit_packet;
         conn_id.protocol = iph->protocol;
         conn_id.src_ip4 = iph->saddr;

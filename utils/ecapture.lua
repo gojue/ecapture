@@ -10,6 +10,8 @@ ecapture = Proto("eCapture", "eCapture enhances the capture data viewable in the
 
 local ECAPTURE_MAGIC = 0xCC0C4CFC
 local packet_comments = Field.new("frame.comment")
+local ipv4_version = Field.new("ip.version")
+local ipv6_version = Field.new("ipv6.version")
 
 local fields = {}
 
@@ -54,20 +56,28 @@ end
 
 function ecapture.dissector(buffer, pinfo, tree)
 
-  if buffer:len() < 14 then return end
-  local eth_header_protocol = buffer(12, 2):uint()
-  local header = 14
-  while eth_header_protocol == 0x8100 or eth_header_protocol == 0x88a8 do
-    if buffer:len() < header + 4 then return end
-    eth_header_protocol = buffer(header + 2, 2):uint()
-    header = header + 4
+  local v4, v6 = ipv4_version(), ipv6_version()
+  local header, protocol = 0, nil
+  -- Wireshark may also expose ip.version on IPv6 packets.
+  if v6 and v6.offset == 0 then
+    protocol = 0x86dd
+  elseif v4 and v4.offset == 0 and v4.value == 4 then
+    protocol = 0x0800
+  else
+    if buffer:len() < 14 then return end
+    header, protocol = 14, buffer(12, 2):uint()
+    while protocol == 0x8100 or protocol == 0x88a8 do
+      if buffer:len() < header + 4 then return end
+      protocol = buffer(header + 2, 2):uint()
+      header = header + 4
+    end
   end
   local iplen
-  if eth_header_protocol == 0x800 then
+  if protocol == 0x800 then
     if buffer:len() < header + 20 then return end
     iplen = buffer(header + 2, 2):uint()
     if iplen < 20 then return end
-  elseif eth_header_protocol == 0x86dd then
+  elseif protocol == 0x86dd then
     if buffer:len() < header + 40 then return end
     iplen = 40 + buffer(header + 4, 2):uint()
   else
@@ -76,7 +86,7 @@ function ecapture.dissector(buffer, pinfo, tree)
   local offset = header + iplen
   if offset > buffer:len() then return end
   -- Preserve compatibility with minimum-frame Ethernet zero padding.
-  if offset < 60 and buffer:len() >= 60 then
+  if header > 0 and offset < 60 and buffer:len() >= 60 then
     local padded = true
     for i = offset, 59 do
       if buffer(i, 1):uint() ~= 0 then padded = false; break end
