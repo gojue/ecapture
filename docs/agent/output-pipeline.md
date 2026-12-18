@@ -167,10 +167,23 @@ keep healthy connections processing while connection-local failures are isolated
 No dependency, key-cache capacity, resource limit or SDK recovery policy is
 changed here.
 
+Each section has one interface description. All packets use index 0, including
+packets with argv comments. For explicitly selected TUN (`ARPHRD_NONE`),
+cellular (`ARPHRD_RAWIP`) and PPP devices, `pcapng.InterfaceLinkType` selects
+`LINKTYPE_RAW` (101). Loopback, unknown devices and lookup failures retain
+Ethernet framing. TC uses the same choice for its IP offset and pcap filter
+on kernels with global variable support. Older kernels retain the Ethernet
+parser and their existing filter limitations.
+
+PID and UID checks apply once TC can match a packet to a send context.
+The TCP handshake can precede the first send. If another process is filtered
+out after its SYN, the SDK can report `missing_client_hello` for that flow and
+return an error at shutdown even when the selected flow decrypted successfully.
+
 TC reports send-context PID/Comm in the event header without modifying wire
 packets. `PacketEvent` passes these fields and endpoint provenance to
-`Session.WritePacketWithProcess`, which appends an Ethernet trailer in both
-file and low-latency sessions: big-endian magic `0xCC0C4CFC`, uint32 PID,
+`Session.WritePacketWithProcess`, which appends a process trailer to the original
+frame or raw IP packet. The trailer contains big-endian magic `0xCC0C4CFC`, uint32 PID,
 uint8 Comm length, up to 16 Comm bytes, version `1`, endpoint `1` (source) or
 `2` (destination), and four zero FCS placeholder bytes. The legacy prefix stays
 compatible with `utils/ecapture.lua`; this is packet data, not an EPB option.
@@ -196,22 +209,24 @@ are nested under `LogEntry.event_payload.text`; v1 decoders are not supported.
 Consumers must preserve the raw bytes and truncation flag; process arguments
 are captured snapshots, not guaranteed original exec commands.
 
-The matching SDK reads legacy and extended trailers. Ownership is independent
-of connection keys: one known local endpoint owns both directions; two local
-endpoints use their respective senders. Missing/conflicting ownership stays
-unknown, and late observations only affect subsequent callbacks. TC attribution
-does not resolve VLAN/IPv6 extension headers, namespace collisions, shared
-sockets or missed TCP SYN reuse. Keep the SDK dependency pinned to a version
-that reads this trailer, and retain the gopacket replacement.
+Decryptor v1.4.7 and later read legacy and extended process trailers on both
+Ethernet frames and raw IPv4/IPv6 packets. Minimum frame padding applies only
+to Ethernet. Raw IP trailers start immediately after the outer IP packet.
+Ownership is independent of connection keys. One known local endpoint owns both
+directions. Two local endpoints use their respective senders. Missing or
+conflicting ownership stays unknown. Late observations only affect subsequent
+callbacks. TC attribution does not resolve VLAN/IPv6 extension headers,
+namespace collisions, shared sockets or missed TCP SYN reuse. Keep the SDK
+pinned to a version that reads both link types and retain the gopacket
+replacement.
 
 When the SDK provides `Metadata["tls"]` as a string map, the text/pcapng
 publisher copies this non-secret handshake snapshot into v2 `TextEvent.tls`
 (field 20), nested under `LogEntry.event_payload.text`. This does not change the
 formatted TEXT payload. Version/cipher/ALPN are observed selections, while
 JA3/JA4 and SNI come from the first wire ClientHello (Outer for ECH). Missing observations
-remain absent. SDK v1.4.3 introduced this optional metadata; the current
-dependency in `go.mod` is v1.4.5. This version waits for missing TCP bytes
-before acting on an early FIN.
+remain absent. SDK v1.4.3 introduced this optional metadata. Since v1.4.5,
+the SDK waits for missing TCP bytes before acting on an early FIN.
 
 `config.DecryptConfig` holds the shared serializable parsing options for TLS,
 GoTLS and GnuTLS. `--text-protocol` selects DoT/DoH/DoQ/MQTT/Redis;

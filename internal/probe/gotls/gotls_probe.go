@@ -134,7 +134,9 @@ func (p *Probe) Start(ctx context.Context) error {
 	}
 
 	// Initialize eBPF manager
-	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), p.getManagerOptions()); err != nil {
+	opts := p.getManagerOptions()
+	base.ConfigureTC(p.bpfManager, &opts, p.config.PcapFilter)
+	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), opts); err != nil {
 		return errors.NewEBPFLoadError("gotls manager init", err)
 	}
 
@@ -288,10 +290,6 @@ func (p *Probe) setupManager() error {
 	case handlers.ModeText:
 		if p.config.TextSource == handlers.TextSourcePcapng {
 			err = p.setupManagerPcapNG(masterSecretSection, masterSecretFunc)
-			if err == nil && p.config.PcapFilter != "" {
-				ebpfFuncs := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-				p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(p.bpfManager, ebpfFuncs, p.config.PcapFilter)
-			}
 		} else {
 			err = p.setupManagersText(writeSection, readSection, writeFunc, readFunc)
 		}
@@ -299,11 +297,6 @@ func (p *Probe) setupManager() error {
 		err = p.setupManagersKeyLog(masterSecretSection, masterSecretFunc)
 	case handlers.ModePcap, handlers.ModePcapng:
 		err = p.setupManagerPcapNG(masterSecretSection, masterSecretFunc)
-		if err == nil && p.config.PcapFilter != "" {
-			p.Logger().Info().Str("filter", p.config.PcapFilter).Msg("Applying BPF filter to TC probes")
-			ebpfFuncs := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-			p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(p.bpfManager, ebpfFuncs, p.config.PcapFilter)
-		}
 	}
 
 	return err

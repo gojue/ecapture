@@ -143,7 +143,6 @@ func newPcapngHandler(sink writers.ByteSink, ifName, filter string, lger *logger
 		return nil, errors.New(errors.ErrCodeResourceAllocation, "pcapng sink cannot be nil")
 	}
 
-	// Create a pcapng session with Ethernet link type and 65535 snaplen.
 	newSession := pcapng.NewSession
 	if lowLatency {
 		newSession = pcapng.NewLowLatencySession

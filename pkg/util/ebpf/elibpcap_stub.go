@@ -19,15 +19,20 @@ package ebpf
 import (
 	"github.com/cilium/ebpf"
 	manager "github.com/gojue/ebpfmanager"
+	"github.com/google/gopacket/layers"
 )
 
-func injectPcapFilter(progSpec *ebpf.ProgramSpec, pcapFilter string) (*ebpf.ProgramSpec, error) {
+func injectPcapFilter(progSpec *ebpf.ProgramSpec, pcapFilter string, l2 bool) (*ebpf.ProgramSpec, error) {
 	// Stub: pcap filter injection not available without the dynamic build tag.
 	return progSpec, nil
 }
 
-// PrepareInsnPatchers prepares instruction patcher functions for the given eBPF functions and pcap filter.
-// This stub returns an empty list; pcap filtering is only available when built with -tags dynamic.
-func PrepareInsnPatchers(m *manager.Manager, ebpfFuncs []string, pcapFilter string) []manager.InstructionPatcherFunc {
+// PrepareInsnPatchers retains the Ethernet default for existing callers.
+func PrepareInsnPatchers(_ *manager.Manager, ebpfFuncs []string, pcapFilter string) []manager.InstructionPatcherFunc {
+	return PrepareInsnPatchersForLinkType(ebpfFuncs, pcapFilter, layers.LinkTypeEthernet)
+}
+
+// PrepareInsnPatchersForLinkType compiles filters for the framing exposed by TC.
+func PrepareInsnPatchersForLinkType(ebpfFuncs []string, pcapFilter string, link layers.LinkType) []manager.InstructionPatcherFunc {
 	return nil
 }

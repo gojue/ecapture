@@ -61,8 +61,8 @@ func (c *CaptureInterfaceConfig) SetDefaultIfname() error {
 // selectCaptureInterface prefers a main-table default route with the lowest
 // metric, then historical traffic counters, then an up interface. Equal choices
 // use the lowest interface index, independent of netlink dump order. Automatic
-// selection is limited to Ethernet interfaces because the TC parser expects an
-// Ethernet header; explicit choices are still validated by the existing path.
+// selection stays limited to Ethernet interfaces. Raw IP interfaces such as
+// Android TUN and cellular data devices require an explicit choice.
 func selectCaptureInterface(links []netlink.Link, routes []netlink.Route) (string, string) {
 	candidates := make(map[int]*netlink.LinkAttrs)
 	for _, link := range links {

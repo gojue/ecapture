@@ -37,6 +37,27 @@ import (
 	"github.com/gojue/ecapture/v2/internal/output/writers"
 )
 
+func TestCaptureLinkType(t *testing.T) {
+	for _, tc := range []struct {
+		hardware uint16
+		want     layers.LinkType
+	}{
+		{65534, layers.LinkTypeRaw}, // TUN (ARPHRD_NONE)
+		{519, layers.LinkTypeRaw},   // rmnet (ARPHRD_RAWIP)
+		{512, layers.LinkTypeRaw},   // PPP
+		{1, layers.LinkTypeEthernet},
+		{772, layers.LinkTypeEthernet}, // Linux loopback has Ethernet framing at TC
+		{65535, layers.LinkTypeEthernet},
+	} {
+		if got := linkTypeForARPHRD(tc.hardware); got != tc.want {
+			t.Errorf("ARPHRD %d: got %v, want %v", tc.hardware, got, tc.want)
+		}
+	}
+	if got := InterfaceLinkType("missing-interface"); got != layers.LinkTypeEthernet {
+		t.Errorf("unavailable interface: got %v", got)
+	}
+}
+
 func TestSessionProcessArgsOptionsKeepPacketBytes(t *testing.T) {
 	for _, rawArgs := range [][]byte{[]byte("tool\x00two words\x00\x00参数\x00\xff\x00"), append(bytes.Repeat([]byte{'x'}, 255), 0), bytes.Repeat([]byte{'x'}, 256)} {
 		var output bytes.Buffer

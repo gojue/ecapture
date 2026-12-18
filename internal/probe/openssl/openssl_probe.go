@@ -146,6 +146,7 @@ func (p *Probe) Start(ctx context.Context) error {
 	if err != nil {
 		return errors.NewEBPFLoadError("openssl CO-RE target BTF", err)
 	}
+	base.ConfigureTC(p.bpfManager, &opts, p.config.PcapFilter)
 	if err := p.bpfManager.InitWithOptions(bytes.NewReader(byteBuf), opts); err != nil {
 		return errors.NewEBPFLoadError("openssl manager init", err)
 	}
@@ -682,10 +683,6 @@ func (p *Probe) setupManager() error {
 	case handlers.ModeText:
 		if p.config.TextSource == handlers.TextSourcePcapng {
 			err = p.setupManagerPcapNG()
-			if err == nil && p.config.PcapFilter != "" {
-				ebpfFuncs := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-				p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(p.bpfManager, ebpfFuncs, p.config.PcapFilter)
-			}
 		} else {
 			err = p.setupManagerText()
 		}
@@ -693,11 +690,6 @@ func (p *Probe) setupManager() error {
 		err = p.setupManagerKeyLog()
 	case handlers.ModePcap, handlers.ModePcapng:
 		err = p.setupManagerPcapNG()
-		if err == nil && p.config.PcapFilter != "" {
-			p.Logger().Info().Str("filter", p.config.PcapFilter).Msg("Applying BPF filter to TC probes")
-			ebpfFuncs := []string{base.TcFuncNameIngress, base.TcFuncNameEgress}
-			p.bpfManager.InstructionPatchers = pkgebpf.PrepareInsnPatchers(p.bpfManager, ebpfFuncs, p.config.PcapFilter)
-		}
 	}
 	if err != nil {
 		return err

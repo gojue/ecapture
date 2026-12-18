@@ -21,8 +21,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
-	"math"
-	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +29,7 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
+	"golang.org/x/sys/unix"
 
 	"github.com/gojue/ecapture/v2/internal/errors"
 	lger "github.com/gojue/ecapture/v2/internal/logger"
@@ -55,7 +54,6 @@ const (
 type Session struct {
 	encoder   *pcapgo.NgWriter
 	sink      writers.ByteSink
-	ifaceIdx  int
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
@@ -85,6 +83,34 @@ type Session struct {
 	logger      *lger.Logger
 }
 
+// InterfaceLinkType reports the framing seen by TC. SIOCGIFHWADDR returns
+// the ARPHRD type even for devices without a hardware address. Keep the
+// historical Ethernet framing for loopback, unknown or unavailable devices.
+func InterfaceLinkType(name string) layers.LinkType {
+	req, err := unix.NewIfreq(name)
+	if err != nil {
+		return layers.LinkTypeEthernet
+	}
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return layers.LinkTypeEthernet
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := unix.IoctlIfreq(fd, unix.SIOCGIFHWADDR, req); err != nil {
+		return layers.LinkTypeEthernet
+	}
+	return linkTypeForARPHRD(req.Uint16())
+}
+
+func linkTypeForARPHRD(hardware uint16) layers.LinkType {
+	switch hardware {
+	case unix.ARPHRD_NONE, unix.ARPHRD_RAWIP, unix.ARPHRD_PPP:
+		return layers.LinkTypeRaw
+	default:
+		return layers.LinkTypeEthernet
+	}
+}
+
 // NewSession creates a stateful pcapng encoding session over sink.
 func NewSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, logger *lger.Logger) (*Session, error) {
 	return newSession(sink, snaplen, ifName, filter, logger, pcapFlushInterval, dsbGracePeriod, 0)
@@ -111,11 +137,6 @@ func newSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, lo
 	if sink == nil {
 		return nil, fmt.Errorf("pcapng sink cannot be nil")
 	}
-	// Create the pcapng encoder.
-	netIfs, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
 
 	// ecapture.lua decodes the process trailer appended to packet bytes.
 	pcapOption := pcapgo.NgWriterOptions{
@@ -126,41 +147,19 @@ func newSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, lo
 			Comment:     "see https://ecapture.cc for more information. CFC4N <cfc4n.cs@gmail.com>",
 		},
 	}
-	// write interface description
+	// Every packet refers to IDB 0. Extra IDBs with unrelated link types
+	// prevent single-link readers such as libpcap from opening the stream.
 	ngIface := pcapgo.NgInterface{
 		Name:       ifName,
 		Comment:    "eCapture (旁观者): github.com/gojue/ecapture",
 		Filter:     filter,
-		LinkType:   layers.LinkTypeEthernet,
+		LinkType:   InterfaceLinkType(ifName),
 		SnapLength: snaplen,
 	}
 
 	encoder, err := pcapgo.NewNgWriterInterface(sink, ngIface, pcapOption)
 	if err != nil {
 		return nil, err
-	}
-
-	var ifaceIdx int
-	var lastIfaceIdx int
-	// insert other interfaces into pcapng file
-	for _, iface := range netIfs {
-		ngIface = pcapgo.NgInterface{
-			Name:       iface.Name,
-			Comment:    "eCapture (旁观者): github.com/gojue/ecapture",
-			Filter:     "",
-			LinkType:   layers.LinkTypeEthernet,
-			SnapLength: uint32(math.MaxUint16),
-		}
-
-		ifIdx, err := encoder.AddInterface(ngIface)
-		if err != nil {
-			return nil, err
-		}
-		lastIfaceIdx = ifIdx
-		if iface.Name == ifName {
-			// found the interface index
-			ifaceIdx = ifIdx
-		}
 	}
 
 	// Flush the header
@@ -172,16 +171,10 @@ func newSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, lo
 		return nil, err
 	}
 
-	if ifaceIdx == 0 {
-		// if not found, use the last interface index
-		ifaceIdx = lastIfaceIdx
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	pw := &Session{
 		encoder:     encoder,
 		sink:        sink,
-		ifaceIdx:    ifaceIdx,
 		queueReady:  make(chan struct{}, 1),
 		keylogFlush: make(chan chan error),
 		streamFlush: make(chan chan error),
@@ -197,7 +190,7 @@ func newSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, lo
 	return pw, nil
 }
 
-// WritePacketWithProcess preserves the historical Ethernet trailer used by
+// WritePacketWithProcess preserves the historical process trailer used by
 // ecapture.lua. The optional version/endpoint suffix disambiguates loopback
 // ownership without changing the IP packet, TLS bytes, or pcapng block format.
 func (pw *Session) WritePacketWithProcess(data []byte, timestamp time.Time, pid uint32, comm string, endpoint uint32, args []byte, truncated bool) error {
@@ -236,13 +229,9 @@ func (pw *Session) queuePacket(data []byte, timestamp time.Time, args []byte, tr
 		return errors.Wrap(errors.ErrCodeEventDispatch, "pcapng stream failed", err)
 	}
 	captureInfo := gopacket.CaptureInfo{
-		Timestamp:     timestamp,
-		CaptureLength: len(data),
-		Length:        len(data),
-		//InterfaceIndex: pw.ifaceIdx,
-		// set 0 default, Because the monitored network interface is the first one written into the pcapng header.
-		// 设置为0，因为被监听的网卡是第一个写入pcapng header中的。
-		// via : https://github.com/gojue/ecapture/issues/347
+		Timestamp:      timestamp,
+		CaptureLength:  len(data),
+		Length:         len(data),
 		InterfaceIndex: 0,
 	}
 

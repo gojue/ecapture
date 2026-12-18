@@ -27,6 +27,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/perf"
 	"github.com/cilium/ebpf/ringbuf"
+	manager "github.com/gojue/ebpfmanager"
+	"github.com/google/gopacket/layers"
 
 	"github.com/gojue/ecapture/v2/internal/config"
 	"github.com/gojue/ecapture/v2/internal/domain"
@@ -34,15 +36,37 @@ import (
 	"github.com/gojue/ecapture/v2/internal/events"
 	"github.com/gojue/ecapture/v2/internal/logger"
 	outputpipeline "github.com/gojue/ecapture/v2/internal/output"
+	"github.com/gojue/ecapture/v2/internal/output/pcapng"
 	"github.com/gojue/ecapture/v2/internal/output/writers"
 	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
 	"github.com/gojue/ecapture/v2/internal/probe/bytecode"
+	pkgebpf "github.com/gojue/ecapture/v2/pkg/util/ebpf"
 )
 
 const (
 	TcFuncNameIngress = "ingress_cls_func"
 	TcFuncNameEgress  = "egress_cls_func"
 )
+
+// ConfigureTC keeps both classifiers and the injected pcap filter on the
+// same link layer. Hook text and keylog managers have no TC probes.
+func ConfigureTC(m *manager.Manager, opts *manager.Options, filter string) {
+	for _, probe := range m.Probes {
+		if probe.EbpfFuncName != TcFuncNameIngress {
+			continue
+		}
+		link := pcapng.InterfaceLinkType(probe.Ifname)
+		// Kernels before 5.2 cannot rewrite .rodata and have no constant editors.
+		if link == layers.LinkTypeRaw && len(opts.ConstantEditors) != 0 {
+			opts.ConstantEditors = append(opts.ConstantEditors, manager.ConstantEditor{Name: "if_is_l3", Value: uint32(1)})
+		}
+		if filter != "" {
+			functions := []string{TcFuncNameIngress, TcFuncNameEgress}
+			m.InstructionPatchers = pkgebpf.PrepareInsnPatchersForLinkType(functions, filter, link)
+		}
+		return
+	}
+}
 
 // BaseProbe provides common functionality for all probes.
 // Concrete probes should embed this struct and implement probe-specific logic.
