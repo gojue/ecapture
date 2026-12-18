@@ -1,309 +1,268 @@
-# AGENTS.md — eCapture repository guide
+# eCapture repository guide
 
-This is the canonical repository guide for coding agents. Tool-specific files
-such as `CLAUDE.md` and `.github/copilot-instructions.md` are compatibility
-entry points, not separate sources of project truth.
+eCapture uses eBPF on Linux and Android to capture TLS packets and secrets
+and reconstruct application messages. Auxiliary probes cover NSPR, shells and SQL.
+This is the canonical guide for coding agents. Nested `AGENTS.md` files refine
+their subtrees. `CLAUDE.md` and `.github/copilot-instructions.md` point here.
 
-## How to use this guide
+## Project priorities
 
-- These instructions apply to the entire repository unless a deeper
-  `AGENTS.md` narrows them.
-- For runtime behavior, trust source code and tests. For build behavior, trust
-  `go.mod`, `Makefile`, `variables.mk`, `functions.mk`, and current workflows.
-  For maintained E2E behavior, trust `test/e2e/README.md` and its harness.
-- For architecture/runtime/output work, read `docs/agent/architecture.md` and
-  `docs/agent/output-pipeline.md`.
-- For probes, ABI, CLI config, or generated protocols, read
-  `docs/agent/probe-development.md`.
-- For build, formatting, lint, tests, E2E, or CI, read
-  `docs/agent/build-test.md`.
-- Some older prose may lag the code or build files. This guide and current
-  implementation win on factual conflicts.
-- Keep this file and the relevant detailed guide synchronized when a change
-  invalidates a command, path, invariant, or known limitation.
+- **Core probes** (`tls`, `gotls`, `gnutls`) take priority for new features
+  and bug fixes.
+- **All other probes** (`nspr`, `bash`, `zsh`, `mysqld`, `postgres`) receive
+  bug fixes only. Preserve their existing behavior when changing shared code.
+- **Keep changes minimal.** Reuse existing code, tests and scripts. Add files,
+  dependencies or abstractions only when necessary for the requested outcome.
+- **LoongArch64 runner results are advisory.** Never block mainline merges on
+  the self-hosted `loong64-e2e` job. Report failures, skips and pending runs
+  accurately. Keep other CI gates and strict test assertions intact.
 
-## Product priorities
+For core text development, examples, eCaptureQ/Web UI integration and primary
+acceptance, use the CLI and HTTP default `--model text --text-source pcapng`
+and verify SDK-decoded messages. Keep `--text-source hook` working during its
+gradual deprecation. TLS secret hooks remain essential. In promotional material
+give core TLS roughly 80% of the attention and auxiliary probes 20%.
 
-- Core modules: TLS, GoTLS, and GnuTLS for HTTPS/TLS plaintext capture,
-  including OpenSSL, BoringSSL, Go TLS, and GnuTLS support.
-- Core text-mode development, integrations (including eCaptureQ/Web UI),
-  examples, and primary acceptance must use `--model text --text-source pcapng`
-  and the SDK's decoded output.
-- Gradually deprecate `--model text --text-source hook`; retain compatibility
-  during migration. The `tls`, `gotls`, and `gnutls` text sources default to
-  `pcapng`; users can explicitly select `hook`. TLS secret capture hooks are
-  outside this deprecation scope. For TLS-module packet capture without `-i`, select a usable
-  default-route Ethernet interface, then fall back to traffic counters or an
-  up interface. Log the automatic choice and the `-i` override at startup.
-- Non-core modules: Mysqld, Bash, Zsh, and other auxiliary probes. Maintain
-  them, but prioritize core TLS functionality and coverage.
-- In user-facing material such as a promotional article, devote roughly 80%
-  of the attention to the core TLS modules and 20% to non-core modules. This
-  is an emphasis guideline, not a fixed quota for code or tests.
+## Before you start
 
-### Optional machine-local context
+- Check `git status --short --branch` and preserve unrelated work. Trace the
+  affected path and identify the test that demonstrates the expected behavior.
+- The default branch is `master`. Name new branches `<PR type>/<change summary>`,
+  for example `bugfix/add-nil-check`. Use the PR type (such as `feat`, `bugfix`,
+  `docs`, `test` or `chore`) as the only prefix and a concise kebab-case summary.
+- Read `AGENTS.local.md` if present before choosing a host, building, testing,
+  cross-compiling or working remotely. It is optional, stays uncommitted and
+  grants no access or policy exceptions. Keep machine details private and
+  credentials out of both local context and [the template](AGENTS.local.example.md).
+- **Linux hosts only** for Make, compilation, linking, generation, lint,
+  tests and execution, including Android builds. On macOS and Windows use
+  only editing, direct formatting and read-only inspection.
+- On an authorized remote builder verify OS, kernel, architecture, path, branch,
+  commit, worktree, submodules and synchronization before use. Never assume
+  local edits are present or overwrite unknown remote changes.
+- Keep raw captures, argv, commands, SQL and keylogs out of operational logs.
+  Redact logs and test artifacts before sharing. Follow [SECURITY.md](SECURITY.md).
+- Only stage, commit, push, open a PR, tag, publish or release on explicit
+  request. Never commit unredacted capture data or machine-local details.
 
-If `AGENTS.local.md` exists at the repository root, read it before choosing an
-execution environment or running build, test, cross-compilation, or remote-host
-operations. It may refine *where* commands run, but it must not override this
-repository's safety, supported-platform, or verification requirements.
+## Locate the change
 
-- `AGENTS.local.md` is optional and must remain uncommitted.
-- Never require another contributor or a cloud agent to have it.
-- Never copy its machine details into commits, logs, issues, or pull requests.
-- Start from `AGENTS.local.example.md`; do not store credentials in either
-  file.
+Read the relevant sections for each affected area. Trust source and tests
+over older prose or task plans. For builds and E2E follow the checked-out
+build files, workflows and maintained harness.
 
-## Non-negotiable platform boundary
+| Task | Start with | Read |
+| --- | --- | --- |
+| Runtime, dispatch, output | `cli/cmd/root.go`, `internal/domain/`, `internal/probe/base/`, `internal/events/`, `internal/output/` | [Architecture](docs/agent/architecture.md) and [output pipeline](docs/agent/output-pipeline.md) |
+| CLI and HTTP reload | `cli/cmd/`, `cli/http/`, `internal/config/common.go` | [Config changes](docs/agent/probe-development.md#change-a-cli-or-configuration-field) and [HTTP API](docs/remote-config-update-api.md) |
+| Probes, ABI, generated code | `internal/factory/`, `internal/probe/`, `kern/`, `variables.mk` | [Probe development](docs/agent/probe-development.md) |
+| Protocol and receivers | `internal/output/stream/`, `protobuf/v2/validate.go`, `examples/ecaptureq_client/` | [Forwarding](docs/event-forward-api.md), [wire format](protobuf/PROTOCOLS.md), [generation](protobuf/README.md) |
+| Build, formatting, tests, CI, releases | `go.mod`, `Makefile`, `variables.mk`, `functions.mk`, `builder/`, `.github/workflows/` | [Build and verification](docs/agent/build-test.md) and [E2E](test/e2e/README.md) |
 
-eCapture may be edited anywhere, but compilation, linking, linting, tests,
-eBPF generation, and execution require Linux. Android artifacts are also
-built on a Linux host.
+### Commands and probes
 
-- Runtime targets: Linux on `x86_64`, `aarch64`, or `loongarch64`; Android on
-  `x86_64` or `aarch64`.
-- Minimum kernels: x86_64 >= 4.18; aarch64 >= 5.5; Linux loongarch64 >= 6.6.
-- Loading probes requires root or the capabilities documented in
-  `docs/minimum-privileges.md`. Maintained E2E harnesses have stricter root
-  requirements.
-- macOS and Windows are editing, formatting, and read-only inspection
-  environments. Do not run `make`, Go builds/tests, lint, eBPF generation, or
-  E2E there.
-- Before using a remote Linux builder, verify its OS, architecture, checkout
-  path, branch, commit, worktree, submodules, and synchronization state. Never
-  assume local edits are present remotely or overwrite remote work.
-- New or changed build/test scripts must reject unsupported OS, architecture,
-  and kernel combinations before doing eBPF work.
-- If the required Linux/root environment is unavailable, report exactly what
-  was not run; never claim an unexecuted build or runtime passed.
+Linux supports all eight commands. Android includes `tls`, `gotls` and `bash`.
+Check both `ecap_android` build constraints and `variables.mk` targets.
 
-## Fast mental model
+| Command (alias) | Under `internal/probe/` | What to check |
+| --- | --- | --- |
+| `tls` (`openssl`) | `openssl` | OpenSSL/BoringSSL mappings in `libs.go` (`sslVersionBpfMap`), `boringssl_symbol.go`, `kern/openssl*_kern.c` and `kern/boringssl*_kern.c` |
+| `gotls` (`tlsgo`) | `gotls` | Go TLS symbols in `config_symbol.go`, `go_instructions_*.go` and `kern/gotls_kern.c`. External linking can move `runtime.text` past the start of ELF `.text`. |
+| `gnutls` (`gnu`) | `gnutls` | Patch-specific offsets in `config.go` (`gnuTLSVersionAssets`) and `kern/gnutls_*_kern.c` |
+| `nspr` (`nss`) | `nspr` | NSS/NSPR reads and writes, wired by `cli/cmd/nss.go` |
+| `bash`, `zsh` | `bash`, `zsh` | Shell commands. Zsh has no HTTP reload route. |
+| `mysqld`, `postgres` | `mysql`, `postgres` | MySQL/MariaDB and PostgreSQL queries |
 
-eCapture attaches uprobes, kprobes, and TC programs, reads perf/ring-buffer
-events, decodes their binary ABI in Go, and routes validated events to output
-handlers and writers.
+## Follow a capture
 
 ```text
-main.go -> cli.Start() -> Cobra RunE -> runProbe()
-  -> config.Validate() -> factory.CreateProbe()
-  -> Probe.Initialize() / Start()
-  -> embedded eBPF asset + ebpfmanager
-  -> perf/ringbuf sample -> EventDecoder.Decode()
-  -> optional module-private EventPreprocessor
-  -> events.Dispatcher -> text/keylog/pcapng handler -> ByteSink
-                       -> low-latency pcapng -> decrypt SDK -> text ByteSink
-                       -> typed Protobuf v2 stream EVENT publisher
+main.go → cli.Start → cmd.Execute → Cobra RunE → runConfiguredProbe → runProbe
+  → startProbeGeneration → Validate → factory.CreateProbe → Initialize → Start
+  → embedded eBPF → uprobes, kprobes, TC → perf/ringbuf readers
+  → EventDecoder.Decode → optional EventPreprocessor → Dispatcher.Dispatch
+      packets + secrets → low-latency pcapng → ecapture_decryptor → TEXT
+      hook or auxiliary text → PublisherHandler → TEXT
+      native encoder → local ByteSink + network KEYLOG or PCAPNG
 ```
 
-`runProbe` owns signal handling and runtime reload orchestration. A concrete
-probe owns its eBPF manager, attachments, maps/decoders, and mode-specific
-handlers. `base.BaseProbe` owns shared logging, the default text handler,
-readers, dispatch, reorder support, and common shutdown behavior.
+The CLI supplies typed publishers and sets `SuppressDefaultText`. The fallback
+`TextHandler`, `pkg/event_processor/` and `internal/output/encoders/` are outside
+the production CLI text path. If a probe starts but produces no events,
+[trace the asset, attachments, maps and readers](docs/agent/probe-development.md#no-event-troubleshooting-order).
 
-See `docs/agent/architecture.md` for the CLI/probe matrix, repository map, and
-package ownership.
+### CLI and reload
 
-## Critical cross-file invariants
+- Pass shared fields through `runConfiguredProbe` and `config.CommonConfig`.
+  HTTP applies `CommonConfigPatch` to a fresh module config. Distinguish omitted
+  fields from explicit zero values. CLI `--mapsize` counts pages while HTTP
+  `per_cpu_map_size` counts bytes. Keep `Validate` idempotent.
+- `runProbe` owns signals, listeners and outputs. Keep borrowed
+  `output.RuntimeDependencies` out of JSON. Core HTTP factories reject removed
+  routing/rotation fields and process-lifetime settings even when null.
+- Validate the same-probe candidate before stopping capture. Reattach outputs
+  with a fresh context. Acknowledge success only after startup. On failure,
+  try the previous configuration and report the error. Drain then close each
+  generation's network connections.
+- Preserve explicit `-i` choices, including `-i lo` for loopback. For packets,
+  `internal/config/capture_interface.go` prefers a usable default-route Ethernet
+  interface, then traffic counters, then an up interface. Log the choice,
+  reason and override at startup.
 
-- CLI imports trigger each probe's `register.go` `init()`. A seemingly unused
-  import may be required for factory registration.
-- Treat attachment and event plumbing as one atomic change:
+### Probes and binary events
 
-  ```text
-  C SEC section          <-> manager.Probe.Section
-  C BPF function         <-> EbpfFuncName
-  target symbol/offset   <-> AttachToFuncName / UAddress
-  C map identifier       <-> manager.Map.Name / decoder registration
-  C global variable      <-> manager.ConstantEditor
-  C event layout         <-> Go event struct / DecodeFromBytes
-  ```
+- CLI imports run each `register.go` initializer. Register only at package init.
+  Duplicate-registration errors are currently discarded.
+- Match C `SEC` and function to manager `Section` and `EbpfFuncName`, binary and
+  symbol/offset to `BinaryPath` and `AttachToFuncName`/`UAddress`, and globals
+  to `ConstantEditor`. Wire every event map to its manager, decoder and reader.
+  Respect verifier bounds, stack limits and old-kernel helper availability.
+- Change C records and Go `DecodeFromBytes` together. Preserve order, widths,
+  signedness, byte order, arrays and padding. Check lengths and discriminators
+  before slicing. Allow trailing perf alignment bytes.
+- For TC, match `kern/tc.h` to all three TLS `event_packet.go` decoders.
+  A 48-byte little-endian header precedes 0–256 argv bytes and exactly
+  `PacketLen` packet bytes. Preserve endpoint attribution, PID/Comm trailer
+  and argv comments in `internal/output/pcapng/session.go`.
+- Align version mappings, `variables.mk` targets and `BaseProbe.SelectBytecode`
+  keys (`*_kern_core.o`, `*_kern_noncore.o`). Auto mode (`--btf=0`) uses
+  [cached BTF detection](internal/probe/bytecode/selector.go) when needed.
+  Explicit CO-RE (`1`) and non-CO-RE (`2`) fail if unavailable. Android `tls`
+  CO-RE uses running-kernel vmlinux BTF.
 
-- Preserve C/Go event field order, signedness, widths, byte order, arrays, and
-  padding. Validate lengths before slicing. Perf samples may contain trailing
-  alignment padding, so do not identify variants by exact length alone.
-- `Configuration.Validate()` may run more than once and must be idempotent.
-- Concrete probes must follow BaseProbe lifecycle ordering. Track every reader;
-  custom reader loops must use `TrackReader` and `GoReaderLoop` equivalents so
-  shutdown can unblock and join them before closing handlers.
-- A terminated pcapng decryption task must call `BaseProbe.Fail`, stop delivery,
-  and propagate a nonzero CLI result even without further events. Connection
-  diagnostics alone do not terminate capture. See `docs/agent/output-pipeline.md`
-  for shutdown, log ownership and the SDK v1.4.3 completion-contract limitation.
-- Dispatcher fan-out is synchronous and unordered. Multiple readers may call
-  one handler concurrently; handlers/writers must be concurrency-safe and
-  tolerate idempotent close. Perf reorder is per map/reader, not global.
-- Module-private records such as OpenSSL connection metadata are consumed
-  before output dispatch; they enrich captured output events instead of
-  becoming standalone text or typed events.
-- `--output` is a repeatable array of process-lifetime destinations, defaulting
-  to `stdout`. Terminals prefix each text event once and preserve its payload;
-  operational logs and keylogs label every line. Files, FIFOs and outgoing TCP
-  use Protobuf v2 JSON Lines. `--stream-listen ws://host:port/path` serves binary
-  v2 subscriptions requiring the `ecapture.v2` subprotocol. `--config-listen`
-  independently enables HTTP configuration updates. There are no old CLI aliases.
-- Core text events carry the SDK's formatted decoded output. Native `keylog`
-  and `pcapng` require explicit local `--keylogfile`/`--pcapfile`; output files
-  receive only runtime logs in these modes. Terminals show only runtime logs in
-  native pcapng mode. Network records carry encoded NSS/pcapng bytes.
-  Late pcapng subscribers receive an independent section with
-  headers and future packets/secrets, without historical replay.
-- Pre-created FIFOs are supported by `--output`, `--keylogfile` and
-  `--pcapfile`, preserving JSON Lines, NSS and pcapng respectively. Start a
-  reader first; missing readers fail promptly. FIFO writes/flushes have a
-  five-second deadline, retain the first failure and never call fsync. There
-  is no automatic reconnection; native FIFO readers must handle EOF and keep
-  a read end open across reload.
-- Runtime outputs are borrowed and reattached on reload. Each generation ends
-  its network connections; raw local artifacts append new sections on reload
-  or rollback. First startup truncates native artifacts. Output files must not
-  alias native artifacts. HTTP reload rejects removed output/rotation fields
-  and process-lifetime destination settings.
-- Linux production tags are `linux,netgo,ebpfassets,dynamic`; Android uses
-  `ecap_android,netgo,ebpfassets,dynamic`. Preserve CO-RE and non-CO-RE paths.
-- Never hand-edit or commit generated `bytecode/*.o`, `bytecode/*.d`,
-  `.build/`, `assets/ebpf_probe_<target>_<goarch>_bindata.go`, generated LoongArch
-  `vmlinux.h`, `bin/ecapture`, or `coverage.out`. Regenerate Protobuf and
-  stringer outputs from their sources.
+### Dispatch and shutdown
 
-## Task guides and verification
+- Consume private records before dispatch. OpenSSL connection records enrich
+  events through the PID/FD cache. Keep reorder per perf reader/map using
+  BPF monotonic time.
+- Dispatch revalidates events and selects handlers via `Supports`. Calls are
+  synchronous and unordered. Make handlers and writers safe for concurrent
+  readers. Join ordinary errors, fail on zero matches and stop immediately
+  on `PipelineError`.
+- An unexpected SDK return during capture, even nil or EOF, must stop delivery,
+  call `BaseProbe.Fail`, wake `runProbe` without another event, log once safely
+  and exit nonzero. Connection diagnostics alone are nonfatal. Check the full
+  [shutdown error](docs/agent/output-pipeline.md#decryption-termination-and-diagnostics)
+  before treating EOF as success.
+- The CLI cancels the context, then calls `Stop` and `Close`. Concrete probes
+  release their eBPF manager and module resources. Use `TrackReader` and
+  `GoReaderLoop` or equivalent helpers. `BaseProbe.Close` unblocks and joins
+  readers before the dispatcher closes handlers. Handlers own primary sinks
+  and sessions and borrow publishers. Keep close idempotent and safe after
+  partial initialization.
 
-Before changing a probe, event ABI, build flow, or test harness, read the
-corresponding detailed guide listed above. At minimum:
+## Output contracts
 
-- Documentation-only changes: verify paths, commands, links, and source facts.
-- Go logic: format touched files, run targeted tests, and complete full race
-  plus production-tag lint gates when Linux is available.
-- Event decoders/ABI: add byte-level malformed, short, and padded-sample tests.
-- eBPF C or manager setup: clean-build both CO-RE and non-CO-RE variants for
-  affected architectures.
-- CLI/output/capture modes: run the relevant strict E2E case on a real
-  Linux/Android kernel.
-- OpenSSL/BoringSSL mappings: test mapping, both asset variants, and the real
-  library version.
-- CI changes: validate least privilege and trusted/untrusted workflow
-  boundaries.
+`--output` is repeatable. Explicit destinations replace the default `stdout`.
+Files, FIFOs and outgoing TCP under `--output` use Protobuf v2 JSON Lines.
+Separate operational `PROCESS_LOG` from captured `EVENT`. Terminals prefix each
+text event once, preserve payload bytes and label each log or NSS line.
 
-Canonical commands, prerequisites, build races, E2E semantics, and the full
-verification matrix live in `docs/agent/build-test.md`.
+| Mode | Local artifact | Terminal | File/FIFO `--output` | Network event |
+| --- | --- | --- | --- | --- |
+| Text from pcapng | Optional `--pcapfile`, `--keylogfile` | Logs + SDK text | Logs + TEXT | Decoded TEXT with metadata |
+| Text from hook | None required | Logs + hook text | Logs + TEXT | Hook TEXT |
+| Keylog | Require `--keylogfile` | Logs + NSS lines | Logs only | Encoded NSS bytes |
+| Pcapng | Require `--pcapfile`, optional `--keylogfile` | Logs only | Logs only | Encoded pcapng bytes |
 
-## Code conventions
+- For HTTP/WebSocket, QUIC, raw chunks and opt-in protocol decoders, trace
+  `cli/cmd/output_flags.go` → `internal/config/decrypt.go` →
+  `internal/output/decrypt/sink.go`. These options require text from pcapng.
+  Preserve argv, truncation and TLS metadata alongside the payload.
+- `--stream-listen ws://host:port/path` serves binary Protobuf v2 and requires
+  `ecapture.v2`. Clients receive current `collector_info` and recent logs.
+  Late pcapng clients get fresh headers and future packets/secrets only.
+  `--config-listen` enables HTTP updates separately. Outgoing WS/WSS is
+  unsupported. The old `--listen`, `--ecaptureq`, `--eventaddr`, `--logaddr`
+  and rotation flags were removed without aliases.
+- Reject duplicate or aliased paths before opening sinks. Native files truncate
+  at startup and append on reload/rollback with fresh pcapng sections. Regular
+  JSON files append immediately, batch disk syncs and sync the remainder on close.
+- Open a reader before capture on pre-created FIFOs. Retain the first error,
+  bound writes/flushes to five seconds and never reconnect or fsync. Native
+  readers must stay open across reload EOF.
 
-- Module/import path: `github.com/gojue/ecapture/v2`; preserve the `/v2`
-  suffix in new imports.
-- Keep changes focused and follow the nearest working implementation. Probe
-  implementations are not perfectly uniform, so do not copy one blindly.
-- Do not add files unless necessary for the requested change. Prefer reusing
-  existing code, scripts, and tests, and keep changes as small as practical.
-  Avoid unrelated refactors and unnecessary helper layers.
-- In probe/domain lifecycle code, prefer structured constructors and codes in
-  `internal/errors`, adding context where useful. Preserve normal `%w`
-  wrapping at boundaries where that is the local pattern.
-- Use `internal/logger` inside probes/runtime code and zerolog in the CLI
-  layer. Do not add ad-hoc `fmt.Println` or standard `log` calls for runtime
-  logging.
-- Format only touched files: `gofmt`/`goimports` for Go and the repository's
-  exact clang-format style for C. `make format` is a broad C-only target.
-- Keep eBPF verifier limits, bounded loops, stack use, helper availability,
-  and old-kernel compatibility in mind.
-- Preserve the `github.com/google/gopacket` replacement in `go.mod` unless a
-  maintainer explicitly directs otherwise.
-- Root `LICENSE` is Apache-2.0. Preserve each file's existing SPDX header;
-  some imported or kernel-facing headers use other compatible licenses. Do
-  not propagate stale prose that says AGPL, and leave license changes to a
-  maintainer-directed task.
+## Verify the change
 
-## Safety, Git, and release boundaries
+Apply every relevant row. A build or unit test alone cannot prove capture.
 
-- Captured logs, commands, SQL, keylogs, pcap/pcapng files, and test artifacts
-  may contain secrets. Never commit or paste them unredacted.
-- Preserve unrelated worktree changes. Do not stage, commit, push, open a PR,
-  publish, tag, or release unless the user explicitly requests it.
-- Name new branches with a conventional purpose prefix such as `feat/`,
-  `bugfix/`, `docs/`, `test/`, or `chore/`, followed by a concise kebab-case
-  description.
-- The default branch is `master`. If asked to commit, follow
-  `<package>: <what changed>`, keep the subject <= 70 characters, and explain
-  why in the body as documented in `CONTRIBUTING.md`. Write the entire commit
-  message in English unless the user explicitly requests a specific other
-  language.
-- Write GitHub pull request titles and bodies in English unless the user
-  explicitly requests a specific other language.
-- Keep ordinary fork-PR build/test jobs read-only and secret-free. Keep
-  scanner-specific write permissions narrowly scoped. Any trusted write-back
-  workflow must not execute untrusted fork code or its artifacts.
-- Do not weaken security checks, verifier failures, or E2E assertions merely
-  to make CI green.
+| Change | Minimum evidence |
+| --- | --- |
+| Documentation only | Check paths, links, commands and claims against source. No build required. |
+| Go logic | Format touched files, run targeted tests, `go test -v -race ./...` and [production-tag lint](docs/agent/build-test.md#unit-tests-and-lint) with real assets and libpcap. |
+| Decoder or ABI | Add byte-level zero, short, malformed, maximum and padded samples. For TC run `TestPacketProcessABIAndClone` in all three modules. |
+| eBPF C or manager | Clean-build `make core` and `make nocore` separately for each affected architecture. |
+| Library mapping or symbol | Test detection, offsets, both asset variants and capture with the real library or binary. |
+| CLI, output, capture or protocol | Run relevant strict E2E cases on a real target kernel. Verify content, metadata, channel isolation, reload and final drain. |
+| Build or CI | Check affected regressions in `test/build/`, workflow behavior, permissions and fork isolation. |
 
-## Known state and traps
+### Linux commands
 
-- GnuTLS uses versioned C assets selected from the detected library patch
-  release; keep the supported version-to-asset table synchronized with
-  `kern/gnutls_*_kern.c`.
-- Runtime reload reattaches process-lifetime output dependencies and creates a
-  fresh probe context, but retains the original factory probe type; it is not
-  a cross-probe hot-swap facility.
-- Shared serializable probe fields are applied through
-  `internal/config.CommonConfig` for every Cobra command and HTTP config
-  factory. Keep process-lifetime output dependencies out of that copy path.
-- HTTP reload retains the running probe type, validates a candidate before
-  switching, and acknowledges success only after the new generation starts.
-- Probe registration currently discards duplicate-registration errors.
-- Every probe uses the shared bytecode selector. `--btf=0` resolves kernel BTF
-  once per process, while explicit modes fail when the linked asset set cannot
-  satisfy them. Generated non-CO-RE objects use `*_kern_noncore.o`.
-- `pkg/event_processor` and `internal/output/encoders` are not in the current
-  production CLI event path.
-- `TARGET_ARCH` selects the build artifact architecture (`amd64`, `arm64`,
-  or `loong64`). `CROSS_ARCH` is a compatible alias used only when
-  `TARGET_ARCH` is unset.
-- Non-CO-RE compilation must retain Kbuild's `-fms-extensions` support for
-  tagged anonymous fields in Linux 6.19+ headers; dropping it breaks field
-  access and structure layout on Linux 7.x.
-  LoongArch CO-RE needs the same support for generated runtime BTF headers.
-  x86 non-CO-RE headers also require `CC_USING_FENTRY` when function tracing
-  is configured; do not enable native `-pg`/`-mfentry` instrumentation for BPF.
-  Linux 7.x x86 per-CPU headers trigger duplicate address-space diagnostics
-  with older Clang. Keep the diagnostic exception scoped to the kernel
-  `linux/bpf.h` include in `kern/ecapture.h`; probe-code warnings stay enabled.
-- `make build` is not Go-only. Switching architecture, Android, or asset modes
-  still requires a clean serial validation even though libpcap, bytecode, Go
-  intermediates, and generated asset names are architecture-isolated. The
-  `assets`, `assets_core`, and `assets_noncore` targets for one architecture
-  write the same generated asset; do not request them together in one parallel
-  make invocation.
-- Linux release builds run in parallel architecture-matrix jobs on separate
-  Ubuntu 24.04 x86_64 runners, then upload validated packages for one publish
-  job to generate checksums, publish the release, and package Docker images.
-  Loong64 joins the same release entry point and PR architecture matrix; only
-  amd64/arm64 produce Android artifacts. Loong64 is cross-built with
-  `TARGET_ARCH=loong64` and the repository's LLVM 22.1.8 wrappers. Do not
-  substitute `loong64` for the `loongarch64-linux-gnu` C target or `loongarch`
-  Kbuild architecture.
-- Native Linux/loong64 production builds also support Debian 13+ with Clang/
-  LLVM 22.1.8, versioned LLD 22 linking and native multiarch libraries.
-  The Clang driver remains Go's external linker entry point.
-  `builder/init_env.sh` prepares dependencies and kernel inputs. Native CO-RE may use the running kernel's
-  BTF; non-CO-RE still requires prepared LoongArch kernel headers. Building
-  against packaged headers does not establish non-CO-RE compatibility with a
-  different running kernel. See `docs/loong64-support.md`.
-- The dedicated LoongArch E2E job shares `e2e.yml` push/PR/manual triggers,
-  but only trusted repository refs enter the host. It builds CO-RE at the event
-  SHA with LLVM 22.1.8 and runs OpenSSL/GoTLS directly from that checkout through
-  a fixed sudo Shell entry point. Harness output streams live to Actions.
-  Fork PRs retain hosted checks. Root-owned hooks enforce trusted refs and
-  clean job processes, caches, raw E2E artifacts and owned TC state on success,
-  failure or cancellation. The uploaded test log is retained for seven days;
-  there is no separate E2E unit.
+Minimum kernels are x86_64 4.18, aarch64 5.5 and Linux-only loongarch64 6.6.
+Changed build/test scripts must reject unsupported OS, architecture and kernel
+combinations before eBPF work. Follow the [build recipes](docs/agent/build-test.md#canonical-build-recipes)
+for toolchains, prepared headers and cross builds.
 
-## Focused references
+- Initialize `lib/libpcap` with `git submodule update --init --recursive` on a
+  fresh checkout. `TARGET_ARCH` selects `amd64`, `arm64` or `loong64`.
+  `CROSS_ARCH` applies only if `TARGET_ARCH` is unset. Android uses `ANDROID=1`
+  with `GOOS=linux`.
+- Validate serially. Run `make clean` then `make all` with the same target
+  settings. Clean again when changing target, toolchain or asset mode.
+  `make build` includes assets. Never parallelize `assets`, `assets_core` and
+  `assets_noncore` for one target.
+- Default Go tests use stub assets. Production tags are
+  `linux,netgo,ebpfassets,dynamic` or `ecap_android,netgo,ebpfassets,dynamic`.
+  Run `make all` before production lint and `make test-race`. The latter
+  expects both asset variants by default.
+- Preserve [kernel compatibility flags](docs/agent/build-test.md#kernel-headers-for-non-co-re-and-cross-builds)
+  and the [Loong64 toolchain and runner boundaries](docs/loong64-support.md).
+  Keep fork builds read-only and secret-free. Limit scanner writes. Never run
+  untrusted code or artifacts in privileged write-back jobs. Native LoongArch
+  CI covers CO-RE OpenSSL/GoTLS on trusted refs only. Preserve cleanup on
+  success, failure and cancellation.
 
-- Architecture and runtime: `docs/agent/architecture.md`
-- Probe and ABI development: `docs/agent/probe-development.md`
-- Build and verification: `docs/agent/build-test.md`
-- User-facing behavior: `README.md`, `README-zh_Hans.md`
-- Build sources: `Makefile`, `variables.mk`, `functions.mk`, `builder/init_env.sh`
-- E2E: `test/e2e/README.md`, `test/e2e/QUICK_REFERENCE.md`
-- Privileges/security: `docs/minimum-privileges.md`, `SECURITY.md`
-- Event forwarding: `docs/event-forward-api.md`, `internal/output/stream/README.md`
-- Generated/config docs: `protobuf/README.md`, `protobuf/PROTOCOLS.md`, `docs/remote-config-update-api.md`
-- GitHub Copilot PR agent: `.github/agents/pr-agent.agent.md`
+For CLI and output changes, start with the affected packages. The second
+command covers the receiver example, a separate Go module.
+
+```sh
+go test -race ./cli/cmd ./cli/http ./internal/events \
+  ./internal/probe/base/... ./internal/output/... ./protobuf/v2
+(cd examples/ecaptureq_client && go test -race ./...)
+```
+
+### Strict capture checks
+
+Probe loading needs root or [documented capabilities](docs/minimum-privileges.md).
+The [Linux harness](test/e2e/README.md#linux) needs root on Ubuntu 22.04+ or
+Debian 13+, a matching binary and Wireshark tools 4.4+. After a native build,
+select affected cases or omit both filters for the full TLS matrix.
+
+```sh
+sudo env PATH="$PATH" E2E_MODULES=tls E2E_MODES=text bash test/e2e/run_e2e.sh
+```
+
+Check live plaintext before shutdown, NSS keys against an independent capture
+and pcapng using only its embedded TLS Decryption Secrets Blocks. Never weaken
+verifier, security, sample-loss or E2E checks. [Android E2E](docs/agent/build-test.md#android-e2e)
+uses Conscrypt/BoringSSL with hook text. Verify decoded text separately.
+Bash/Zsh/MySQL and PostgreSQL suites still use removed output flags.
+
+## Review the diff
+
+- Keep `github.com/gojue/ecapture/v2` imports and the `github.com/google/gopacket`
+  replacement. Use `internal/errors` and `internal/logger` in probes and zerolog
+  in the CLI. Preserve wrapped causes. Format only touched files with `gofmt`,
+  `goimports` or the exact clang-format `STYLE` in `variables.mk`.
+- Never hand-edit or commit `.build/`, `bytecode/*.o`, `bytecode/*.d`,
+  `assets/ebpf_probe_<target>_<goarch>_bindata.go`, generated LoongArch
+  `vmlinux.h`, `bin/ecapture` or `coverage.out`. Regenerate tracked
+  `protobuf/gen/v2/` from `protobuf/proto/v2/ecaptureq.proto` and
+  `cli/http/status_string.go` from `cli/http/resp.go`. Preserve existing SPDX
+  headers and the Apache-2.0 [license](LICENSE).
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for commits, with a `<package>: <what changed>`
+  subject of at most 70 characters and the reason in the body. Use English for
+  commits and GitHub PRs unless requested otherwise.
+- Keep this file and affected guides in sync when paths, commands, contracts
+  or limitations change. Check `README.md` and `README-zh_Hans.md` for user-facing
+  changes. Review `git diff` and `git diff --check`. Report changed behavior,
+  checks run, results and exact skipped commands with reasons.

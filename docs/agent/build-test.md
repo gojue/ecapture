@@ -37,9 +37,9 @@ Key build requirements:
 - libelf development files and suitable Linux headers/source;
 - the recursive `lib/libpcap/` submodule.
 
-CI currently uses golangci-lint v2.13.2 and also installs `llvm-strip`.
-`llvm-strip` is not currently invoked by the normal build recipe, so do not
-describe it as a universal hard dependency.
+CI currently uses golangci-lint v2.13.2. Both CO-RE and non-CO-RE object
+recipes run `$(CMD_STRIP) -g`. See `variables.mk` for the default `llvm-strip`
+and the versioned LoongArch tool.
 
 Initialize dependencies on Linux:
 

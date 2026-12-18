@@ -371,4 +371,4 @@ assertions to accept startup logs or empty artifacts.
 
 Set `E2E_REQUIRE_TLS_METADATA=true` with the OpenSSL text suite to require JA3,
 JA4, TLS version and cipher suite on the pcapng-source typed EVENT. These
-handshake snapshots are provided by the pinned Decryptor v1.4.3 dependency.
+handshake snapshots come from the Decryptor SDK pinned in [go.mod](../../go.mod).
