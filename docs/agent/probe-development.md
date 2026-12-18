@@ -132,8 +132,9 @@ treats any lost-sample evidence as a test failure; preserve that distinction.
 - A byte-backed handler is registered under
   `handler.Name() + "-" + handler.Writer().Name()`. A typed publisher handler
   may have a nil writer and must supply a unique `handler.Name()` instead.
-- Dispatch joins every supported-handler error, even when another handler
-  succeeds. An event with no supporting handler is also an error.
+- Dispatch joins ordinary handler errors even if another handler succeeds.
+  A terminal `PipelineError` stops delivery immediately. An event with no
+  supporting handler is also an error.
 - Heavy work in a synchronous handler can increase sample loss. Add bounded,
   explicit async behavior only when ordering and shutdown are defined.
 
@@ -256,11 +257,15 @@ preference.
 
 All three TLS packet managers must attach `tcp_sendmsg`, `udp_sendmsg`,
 `udp_send_skb` and `udp_v6_send_skb` for TC capture; verify actual attachments
-with `bpftool perf show` and inspect `network_map`. `skb_data_event_t` is a
-40-byte little-endian header: timestamp, PID, 16-byte Comm, packet length,
-interface index, endpoint (0 unknown, 1 source, 2 destination). All three Go
-decoders must match; exclude perf padding from packet bytes and rebuild both
-asset variants with ABI changes. File trailer format is in `output-pipeline.md`.
+with `bpftool perf show` and inspect `network_map`. In `kern/tc.h`,
+`TC_PACKET_MIN_SIZE` covers the 48-byte little-endian header. The first 40
+bytes hold timestamp, PID, 16-byte Comm, packet length, interface index and
+endpoint (0 unknown, 1 source, 2 destination). Two uint32 fields follow for
+argv length and truncation status. The sample carries only the declared argv
+bytes (0–256), then exactly the declared packet bytes, then any perf padding.
+Keep all three TLS `event_packet.go` decoders and `TestPacketProcessABIAndClone`
+tests aligned. Rebuild both asset variants for ABI changes. See
+`output-pipeline.md` for the pcapng trailer and packet comment formats.
 
 ## Generated protocols and code
 

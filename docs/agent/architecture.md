@@ -11,7 +11,7 @@ main.go
   -> cli.Start()
   -> cli/cmd.Execute()
   -> Cobra subcommand RunE
-  -> module config + runProbe(probeType, config)
+  -> runConfiguredProbe() -> runProbe() -> startProbeGeneration()
   -> config.Validate()
   -> factory.CreateProbe()
   -> Probe.Initialize() / Start()
@@ -108,8 +108,11 @@ must remain idempotent and avoid irreversible side effects.
 `domain.Probe` defines `Initialize`, `Start`, `Stop`, and `Close`. Concrete
 probes normally embed `*base.BaseProbe`:
 
-- BaseProbe borrows the process operational logger, owns dispatcher/sink setup, the default text
-  handler, readers, optional perf reorder, and shared shutdown.
+- BaseProbe borrows the process logger and manages the dispatcher, readers,
+  optional perf reorder and shared shutdown. The CLI sets `SuppressDefaultText`
+  to skip the fallback `TextHandler`. Direct text uses `PublisherHandler`.
+  For pcapng-source text, the TLS probe calls `decrypt.Register` and the SDK
+  callback publishes the decoded events.
 - Concrete probes own the eBPF manager, attachments, maps/decoders,
   mode-specific handlers, version selection, and module resources.
 
@@ -174,9 +177,8 @@ The dispatcher has important semantics:
   even if no more events arrive (read deadline plus `flushAll`).
 - Byte-backed handler registration uses handler and sink names; typed
   publisher handlers have a nil `Writer()` and a self-contained unique name.
-- Dispatch aggregates every supported-handler failure. Successful fan-out
-  cannot hide another destination failure, and no supporting handler is an
-  explicit error.
+- Dispatch joins ordinary handler errors and fails if no handler supports
+  the event. A terminal `PipelineError` stops delivery immediately.
 
 Handlers and sinks are concurrency-safe and idempotently closeable. The
 dispatcher is the sole handler close owner; typed publishers are borrowed
