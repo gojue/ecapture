@@ -24,7 +24,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/gojue/ecapture/v2/internal/config"
@@ -554,23 +553,27 @@ func getImpNeeded(soPath string) ([]string, error) {
 	return importedNeeded, nil
 }
 
+// downgradeOpensslVersion selects the asset of the highest mapped OpenSSL
+// version of ver's own release series that is not newer than ver, comparing
+// versions numerically. A version of a series without any mapped release
+// (a new minor or major) is not matched against another series: it falls back,
+// like an unparsable version, to the default asset chosen from soPath. The
+// returned bool reports whether a version-based candidate was used.
 func (c *Config) downgradeOpensslVersion(ver string, soPath string) (string, bool) {
-	var candidates []string
-	// 未找到时，逐步截取ver查找最相近的
-	for i := len(ver) - 1; i > 0; i-- {
-		prefix := ver[:i]
-
-		// 找到所有匹配前缀的key
+	if target, ok := parseOpenSSLVersion(ver); ok {
+		var best opensslVersion
+		var bestKey string
 		for libKey := range sslVersionBpfMap {
-			if strings.HasPrefix(libKey, prefix) && isVersionLessOrEqual(libKey, ver) {
-				candidates = append(candidates, libKey)
+			cand, ok := parseOpenSSLVersion(libKey)
+			if !ok || !cand.sameSeries(target) || target.less(cand) {
+				continue
+			}
+			if bestKey == "" || best.less(cand) {
+				best, bestKey = cand, libKey
 			}
 		}
-
-		if len(candidates) > 0 {
-			// 按ASCII顺序排序，取最大的
-			sort.Strings(candidates)
-			return sslVersionBpfMap[candidates[len(candidates)-1]], true
+		if bestKey != "" {
+			return sslVersionBpfMap[bestKey], true
 		}
 	}
 	var bpfFile string
