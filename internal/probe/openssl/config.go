@@ -15,6 +15,7 @@
 package openssl
 
 import (
+	"bytes"
 	"debug/elf"
 	"encoding/json"
 	goerrors "errors"
@@ -65,6 +66,29 @@ type Config struct {
 	AndroidVer          string   `json:"androidver"`            // Android version (for Android-specific handling)
 
 	boringSSLKeylogErr string // Detection error retained for fallback diagnostics
+	androidSystemLib   string // Candidate only when Conscrypt was selected automatically.
+}
+
+// Android's native libcurl can load a separate copy of Conscrypt's libssl.
+// Uprobes follow the inode. Reuse the resolved offset only for identical code.
+func (c *Config) useAndroidSystemLib() bool {
+	if c.androidSystemLib == "" || !handlers.IsPcapngText(c.CaptureMode, c.TextSource) {
+		return false
+	}
+	primary, err := os.Stat(c.OpensslPath)
+	if err != nil {
+		return false
+	}
+	system, err := os.Stat(c.androidSystemLib)
+	if err != nil || !system.Mode().IsRegular() || primary.Size() != system.Size() || os.SameFile(primary, system) {
+		return false
+	}
+	a, err := os.ReadFile(c.OpensslPath)
+	if err != nil {
+		return false
+	}
+	b, err := os.ReadFile(c.androidSystemLib)
+	return err == nil && bytes.Equal(a, b)
 }
 
 // NewConfig creates a new OpenSSL probe configuration. TextSource stays unset
@@ -478,15 +502,16 @@ func (c *Config) autoDetectBytecode(ver, soPath string, isAndroid bool) string {
 	var found bool
 	// if not found, use default
 	if isAndroid && ver == "" {
-		c.SslVersion = AndroidDefaultFilename
 		androidVer := c.AndroidVer
 		if androidVer != "" {
 			bpfFileKey := fmt.Sprintf("boringssl_a_%s", androidVer)
 			bpfFile, found = sslVersionBpfMap[bpfFileKey]
 			if found {
+				c.SslVersion = bpfFileKey
 				return bpfFile
 			}
 		}
+		c.SslVersion = AndroidDefaultFilename
 		bpfFile, found = sslVersionBpfMap[AndroidDefaultFilename]
 		if !found {
 			//c.Logger().Warn().Str("BoringSSL Version", AndroidDefaultFilename).Msg("Can not find Default BoringSSL version")
