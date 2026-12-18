@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "tc_net_id.h"
+
 // if vmlinux.h not defined
 #ifndef IPPROTO_ICMPV6
 #define IPPROTO_ICMPV6 58
@@ -41,16 +43,6 @@ struct skb_data_event_t {
     u32 args_len;
     u32 args_truncated;
     char args[PROCESS_ARGS_MAX];
-};
-
-struct net_id_t {
-    u32 protocol;
-    u32 src_port;
-    u32 src_ip4;
-    u32 dst_port;
-    u32 dst_ip4;
-    u32 src_ip6[4];
-    u32 dst_ip6[4];
 };
 
 struct net_ctx_t {
@@ -371,8 +363,7 @@ static __always_inline int trace_sendmsg(struct pt_regs *ctx, u32 protocol) {
         conn_id.protocol = protocol;
         conn_id.src_port = lport;
         conn_id.dst_port = bpf_ntohs(dport);
-        __builtin_memcpy(conn_id.src_ip6, src_ip6, sizeof(src_ip6));
-        __builtin_memcpy(conn_id.dst_ip6, dst_ip6, sizeof(dst_ip6));
+        set_socket_ipv6_addrs(&conn_id, src_ip6, dst_ip6);
     } else if (family == AF_INET) {
         u32 src_ip4, dst_ip4;
         bpf_probe_read(&lport, sizeof(lport), &sk->__sk_common.skc_num);

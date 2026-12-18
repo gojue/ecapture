@@ -333,12 +333,12 @@ assert_http3_events() {
 }
 
 assert_http3_pcapng() {
-    local pcap_file="$1" expected_version="$2"
+    local pcap_file="$1" expected_version="$2" port="$3"
     local connection_file="${pcap_file}.connections"
     local tshark_log="${pcap_file}.tshark.log"
     local connections=() labels=() connection stream direction plaintext marker label candidate
     # No external keylog is accepted: independently decrypt eCapture's DSB.
-    if ! tshark -n -r "$pcap_file" -o tls.keylog_file: \
+    if ! tshark -n -r "$pcap_file" -d "udp.port==$port,quic" -o tls.keylog_file: \
         -Y quic.connection.number -T fields -e quic.connection.number -e quic.version -E occurrence=f \
         >"$connection_file" 2>"$tshark_log"; then
         log_error "tshark could not identify HTTP/3 connections"
@@ -362,7 +362,7 @@ assert_http3_pcapng() {
         label=""
         for stream in 0 4; do
             plaintext="${pcap_file}.connection-${connection}.stream-${stream}.plaintext.txt"
-            if ! tshark -n -r "$pcap_file" -o tls.keylog_file: -q \
+            if ! tshark -n -r "$pcap_file" -d "udp.port==$port,quic" -o tls.keylog_file: -q \
                 -z "follow,quic,ascii,$connection,$stream" \
                 >"$plaintext" 2>>"$tshark_log"; then
                 log_error "tshark could not decrypt QUIC connection $connection stream $stream from DSB"
@@ -460,7 +460,7 @@ case_text_pcapng_http3() {
     assert_output_isolation "$operational_log" "$event_file" "$E2E_TOKEN" || return 1
     assert_file_not_contains "$operational_log" "TRAFFIC_SECRET" "TLS secret in operational log" || return 1
     assert_pcapng "$pcap_file" || return 1
-    assert_http3_pcapng "$pcap_file" "$expected_version"
+    assert_http3_pcapng "$pcap_file" "$expected_version" "${address##*:}"
 }
 
 case_text_pcapng_protocol() (
@@ -560,14 +560,15 @@ case_text_pcapng_protocol() (
     assert_file_not_contains "$operational_log" "TRAFFIC_SECRET" "TLS secret in operational log" || return 1
     assert_pcapng "$pcap_file" || return 1
     if [[ "$transport" == udp ]]; then
-        local expected_version=0x00000001
+        local expected_version=0x00000001 port="${address##*:}"
         [[ "$version" != v2 ]] || expected_version=0x6b3343cf
-        tshark -n -r "$pcap_file" -o tls.keylog_file: -Y quic.version -T fields -e quic.version \
+        # An ephemeral port can select another dissector (e.g. PROFINET) before QUIC detection.
+        tshark -n -r "$pcap_file" -d "udp.port==$port,quic" -o tls.keylog_file: -Y quic.version -T fields -e quic.version \
             -E occurrence=f >"${prefix}.versions" 2>"${prefix}.tshark.log" || return 1
         awk -v version="$expected_version" 'NF { seen=1; if ($0 != version) bad=1 } END { exit !seen || bad }' \
             "${prefix}.versions" || { log_error "$protocol wire QUIC version mismatch"; return 1; }
         if [[ "$protocol" == doq || "$protocol" == datagram ]]; then
-            tshark -n -r "$pcap_file" -o tls.keylog_file: -Y "udp.dstport == ${address##*:} && quic.scid" \
+            tshark -n -r "$pcap_file" -d "udp.port==$port,quic" -o tls.keylog_file: -Y "udp.dstport == $port && quic.scid" \
                 -T fields -e quic.scid -E occurrence=f >"${prefix}.client-cids" 2>>"${prefix}.tshark.log" || return 1
             awk 'NF { gsub(/:/, ""); seen=1; if (length != 16) bad=1 } END { exit !seen || bad }' \
                 "${prefix}.client-cids" || { log_error "$protocol requires eight-byte client CIDs on the wire"; return 1; }
