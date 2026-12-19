@@ -1,3 +1,30 @@
+# v2.12.2 (2026-12-19)
+
+## TLS capture and decryption
+
+* `tls`, `gotls`, and `gnutls` now handle raw IP packets on VPN and cellular interfaces in live text mode and saved pcapng files. Select the interface explicitly with `-i tun0` or `-i rmnet_data3`. Automatic selection still considers only Ethernet interfaces. [#1162](https://github.com/gojue/ecapture/pull/1162)
+* OpenSSL and GoTLS now accept active interfaces without an IP address, including bridge ports. IPv4 traffic on dual-stack sockets now retains the process ID and name when both endpoints use IPv4-mapped IPv6 addresses. [#1131](https://github.com/gojue/ecapture/pull/1131) · [#1163](https://github.com/gojue/ecapture/pull/1163)
+* On Android, `tls` in the default `--model text --text-source pcapng` mode now captures handshakes from native apps that load a separate, byte-identical system copy of Conscrypt’s BoringSSL. An explicit `--libssl` still selects only the requested file. [#1158](https://github.com/gojue/ecapture/pull/1158)
+* Upgraded `ecapture_decryptor` to v1.4.7. HTTP/3 requests and responses now stay on the correct connection across QUIC Retry when the client uses a zero-length connection ID. On OpenSSL 3.5.5 with QUIC v1, the key log can still miss the first client application traffic secret when the connection carries only one request and response. [#1152](https://github.com/gojue/ecapture/pull/1152) · [#1162](https://github.com/gojue/ecapture/pull/1162)
+* OpenSSL 3.2+ probes check the object type before reading TLS fields, avoiding invalid reads from QUIC objects. GoTLS now reads arguments correctly from Go 1.17 binaries on amd64 and closes the target ELF file after parsing, preventing descriptor leaks on reload. [#1151](https://github.com/gojue/ecapture/pull/1151) · [#1121](https://github.com/gojue/ecapture/pull/1121)
+
+## Key logs and diagnostics
+
+* TLS 1.3 key logs now support CCM and AEGIS suites, preserve trailing zero bytes in secrets, and skip events with unknown secret lengths. OpenSSL no longer emits a spurious `CLIENT_EARLY_TRAFFIC_SECRET` entry. [#1117](https://github.com/gojue/ecapture/pull/1117) · [#1116](https://github.com/gojue/ecapture/pull/1116)
+* Key log deduplication now remembers at most 65,536 entries to bound memory use during long captures. A repeated secret can appear again after its entry expires. [#1136](https://github.com/gojue/ecapture/pull/1136)
+* Perf readers no longer format captured payloads for debug logs. Malformed length fields in GoTLS secret and MySQL query events no longer cause a panic. [#1125](https://github.com/gojue/ecapture/pull/1125) · [#1122](https://github.com/gojue/ecapture/pull/1122)
+
+## Output and shutdown
+
+* You can now stop or reload an idle pcapng or decoded text capture before the first packet arrives. eCapture logs a warning and continues shutdown or reload. In decoded text mode, incomplete connections alone also produce a warning once the remaining events have drained. Input failures, output failures, and drain timeouts still cause a nonzero exit. [#1128](https://github.com/gojue/ecapture/pull/1128) · [#1166](https://github.com/gojue/ecapture/pull/1166)
+* With `--perf-reorder`, the last events on an idle reader now arrive after the configured delay. WebSocket pcapng streams also reorder packets across adjacent batches so a TCP FIN can follow earlier data that arrived late. [#1124](https://github.com/gojue/ecapture/pull/1124) · [#1150](https://github.com/gojue/ecapture/pull/1150)
+* Hook-based text events now report wall-clock timestamps in JSON Lines and Protobuf v2, fixing dates in January 1970. Console logs preserve large integers and print startup fields only once. [#1142](https://github.com/gojue/ecapture/pull/1142) · [#1155](https://github.com/gojue/ecapture/pull/1155)
+* NSPR text output now includes the captured payload. The Bash probe also searches `/lib64` and `/usr/lib64` for the linked readline library. [#1139](https://github.com/gojue/ecapture/pull/1139) · [#1133](https://github.com/gojue/ecapture/pull/1133)
+
+[Full changelog for v2.12.1 to v2.12.2](https://github.com/gojue/ecapture/compare/v2.12.1...v2.12.2)
+
+<hr>
+
 # v2.12.1 (2026-12-06)
 
 ## TLS capture fixes
