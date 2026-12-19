@@ -154,18 +154,14 @@ cleanup. This relies on the SDK joining its workers after input/context
 cancellation and typed publishers honoring context. It cannot bound an OS-level
 uninterruptible regular-file write/fsync or an arbitrary non-cancellable writer.
 
-SDK completion-contract caveat (identified in v1.4.3):
-`api.go:processPcapngStreamMode` joins `connectionError()` into its result
-during teardown, and
-`pcapng_stream.go:DecryptPcapngStreamWithOptions` joins engine, callback and
-context errors without an overall typed outcome. Thus a locally initiated EOF
-with historical connection failures can still produce nonzero exit. Do not infer
-success from `errors.Is` matching one member of that aggregate. A future SDK
-contract must separately identify successful requested completion with bounded
-connection diagnostics and fatal input/DSB/callback/worker termination; it must
-keep healthy connections processing while connection-local failures are isolated.
-No dependency, key-cache capacity, resource limit or SDK recovery policy is
-changed here.
+After the SDK reads the local pipe EOF, an isolated `ErrConnectionFailures`
+summary produces one warning that some connections could not be fully decoded.
+Healthy messages still drain. The SDK can join connection history with input
+failure, callback failure or cancellation. Check the entire result before
+accepting a summary. An unknown sibling error, a keylog resource limit or an
+output failure still fails the generation. When updating the SDK, check
+`DecryptorEngine.connectionError` and `DecryptPcapngStreamWithOptions` against
+`TestSinkRealSDKMixedConnections` and `TestSinkShutdownClassification`.
 
 Each section has one interface description. All packets use index 0, including
 packets with argv comments. For explicitly selected TUN (`ARPHRD_NONE`),
@@ -178,7 +174,7 @@ parser and their existing filter limitations.
 PID and UID checks apply once TC can match a packet to a send context.
 The TCP handshake can precede the first send. If another process is filtered
 out after its SYN, the SDK can report `missing_client_hello` for that flow and
-return an error at shutdown even when the selected flow decrypted successfully.
+include it in the connection summary even when the selected flow decrypted successfully.
 
 TC reports send-context PID/Comm in the event header without modifying wire
 packets. `PacketEvent` passes these fields and endpoint provenance to

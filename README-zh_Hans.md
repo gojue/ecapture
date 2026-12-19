@@ -183,6 +183,9 @@ sudo ecapture gnutls -m text --text-source=pcapng --gnutls /path/to/libgnutls.so
 DSB 密钥块即使晚于握手和数据包写入，也会被 SDK 用于回放解密。HTTP/3 over
 QUIC v1/v2 已有 GoTLS 测试用例；实际支持取决于对应 TLS 后端能否提供所需密钥。
 
+停止采集时，如果部分连接未能完整解码，eCapture 会输出警告。仅有这类警告时，
+剩余事件排空后正常退出。输入失败、输出失败或排空超时仍会以非零状态退出。
+
 对于已运行的 OpenSSL 原生 QUIC 服务端，在承载其 UDP 流量的网卡上运行
 `ecapture tls --model text --text-source pcapng -i <interface>`。在 OpenSSL 3.5.5 的 QUIC v1 多流测试中，
 每条新连接的两条流均输出了请求和响应。单次交互场景的限制见 [Keylog 模式](#keylog-模式)。

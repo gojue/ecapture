@@ -31,6 +31,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/gopacket"
@@ -587,7 +588,7 @@ func formatTestPacket(protocol, direction string, data []byte) *types.DecryptedP
 
 func TestSinkBackgroundTermination(t *testing.T) {
 	root := &os.PathError{Op: "read", Path: "SENSITIVE", Err: io.ErrUnexpectedEOF}
-	for _, result := range []error{root, nil, io.EOF, context.Canceled, errors.Join(context.Canceled, root), errors.Join(root, sdkcrypto.ErrKeyLogResourceLimit)} {
+	for _, result := range []error{root, nil, io.EOF, decryptor.ErrConnectionFailures, context.Canceled, errors.Join(context.Canceled, root), errors.Join(root, sdkcrypto.ErrKeyLogResourceLimit)} {
 		t.Run(fmt.Sprintf("%T", result), func(t *testing.T) {
 			release := make(chan struct{})
 			failures := make(chan error, 10)
@@ -702,6 +703,111 @@ func TestSinkNormalEOFAndCancel(t *testing.T) {
 		if s.Err() != nil {
 			t.Fatal("late deadline changed completed shutdown")
 		}
+	}
+}
+
+func TestSinkCloseWithoutReadingEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		sink, err := newSink(t.Context(), nil, "", "", nil, []domain.CapturedEventSink{&typedOnlyPublisher{}}, true, types.DecryptOptions{},
+			func(context.Context, io.ReadCloser, func(*types.DecryptedPacket) error, types.DecryptOptions) error {
+				<-release
+				return decryptor.ErrConnectionFailures
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- sink.Close() }()
+		synctest.Wait() // Close is waiting for the SDK, which never consumed its input.
+		close(release)
+		if err := <-done; !captureerrors.IsPipelineError(err) || !errors.Is(err, decryptor.ErrConnectionFailures) {
+			t.Fatal("concurrent Close masked early SDK termination")
+		}
+	})
+}
+
+func TestSinkShutdownClassification(t *testing.T) {
+	// The SDK joins a marked connection history with any input or callback error.
+	history := fmt.Errorf("%w: %w", decryptor.ErrConnectionFailures, errors.Join(io.ErrClosedPipe, context.DeadlineExceeded))
+	unknown := errors.New("private failure detail")
+	for _, tc := range []struct {
+		name   string
+		result error
+		fatal  bool
+	}{
+		{"EOF", io.EOF, false},
+		{"connections", errors.Join(errors.Join(history)), false},
+		{"input", errors.Join(history, decryptor.ErrPipelineFailure), true},
+		{"callback", errors.Join(history, decryptor.ErrEmitFailed), true},
+		{"canceled", errors.Join(history, decryptor.ErrStreamCanceled), true},
+		{"limit", errors.Join(history, sdkcrypto.ErrKeyLogResourceLimit), true},
+		{"unknown", errors.Join(history, unknown), true},
+		{"unknownWithMarker", errors.Join(decryptor.ErrConnectionFailures, unknown), true},
+		{"mixedEOF", errors.Join(io.EOF, unknown), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var failed atomic.Int32
+			first := &typedOnlyPublisher{events: make(chan domain.CapturedEventEnvelope, 2)}
+			second := &typedOnlyPublisher{events: make(chan domain.CapturedEventEnvelope, 2)}
+			sink, err := newSink(parent, func(error) { failed.Add(1) }, "", "", nil, []domain.CapturedEventSink{first, second}, true, types.DecryptOptions{},
+				func(ctx context.Context, input io.ReadCloser, emit func(*types.DecryptedPacket) error, _ types.DecryptOptions) error {
+					if _, err := io.Copy(io.Discard, input); err != nil {
+						return err
+					}
+					// Finish a request/response pair only after the local pipe EOF.
+					for _, direction := range []string{"request", "response"} {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if err := emit(formatTestPacket("http/1.1", direction, []byte(direction))); err != nil {
+							return err
+						}
+					}
+					return tc.result
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			sink.log = logger.New(&logs, false)
+			cancel()
+			err = sink.Close()
+			if tc.fatal {
+				if !captureerrors.IsPipelineError(err) || !errors.Is(err, tc.result) || failed.Load() != 1 {
+					t.Fatal("shutdown lost a terminal cause or reported it more than once")
+				}
+				if strings.Contains(err.Error(), unknown.Error()) || logs.Len() != 0 {
+					t.Fatal("shutdown exposed a private cause")
+				}
+				return
+			}
+			if err != nil || sink.Err() != nil || failed.Load() != 0 {
+				t.Fatalf("ordinary drain failed: %v", err)
+			}
+			if err := sink.Close(); err != nil {
+				t.Fatal(err)
+			}
+			wantWarnings := 0
+			if tc.name == "connections" {
+				wantWarnings = 1
+			}
+			if got := strings.Count(logs.String(), "Some connections could not be fully decoded"); got != wantWarnings {
+				t.Fatalf("unexpected connection warning count: %d", got)
+			}
+			for _, p := range []*typedOnlyPublisher{first, second} {
+				if len(p.events) != 2 || p.closed.Load() {
+					t.Fatal("shutdown lost events or closed a borrowed publisher")
+				}
+				for i, direction := range []string{"request", "response"} {
+					if event := <-p.events; event.Sequence != uint64(i+1) || event.Direction != direction {
+						t.Fatal("shutdown reordered the last pair")
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -877,10 +983,12 @@ func testSinkRealSDKMixedConnections(t *testing.T, link layers.LinkType) {
 	if s.Err() != nil {
 		t.Fatal("connection failure became terminal")
 	}
-	// v1.4.3 returns an untyped history of failed connections at EOF. It cannot
-	// safely be separated from pipeline errors; this integration conservatively
-	// reports it at shutdown, without treating the active stream as broken.
-	_ = s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatalf("connection failures aborted an otherwise drained SDK stream: %v", err)
+	}
+	if !s.connectionFailures {
+		t.Fatal("expected the SDK to report the failed connections at EOF")
+	}
 	if bytes.Contains(logs.Bytes(), []byte("healthy-response")) {
 		t.Fatal("plaintext leaked into diagnostics")
 	}

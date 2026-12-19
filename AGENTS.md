@@ -141,8 +141,9 @@ the production CLI text path. If a probe starts but produces no events,
 - An unexpected SDK return during capture, even nil or EOF, must stop delivery,
   call `BaseProbe.Fail`, wake `runProbe` without another event, log once safely
   and exit nonzero. Connection diagnostics alone are nonfatal. Check the full
-  [shutdown error](docs/agent/output-pipeline.md#decryption-termination-and-diagnostics)
-  before treating EOF as success.
+  [shutdown error](docs/agent/output-pipeline.md#decryption-termination-and-diagnostics).
+  Only after the SDK reads the local pipe EOF may an isolated connection
+  failure summary be reported as a warning. Keep mixed failures fatal.
 - The CLI cancels the context, then calls `Stop` and `Close`. Concrete probes
   release their eBPF manager and module resources. Use `TrackReader` and
   `GoReaderLoop` or equivalent helpers. `BaseProbe.Close` unblocks and joins

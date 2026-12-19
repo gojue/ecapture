@@ -301,48 +301,45 @@ case_pcapng() {
         "$pcap_file" "$E2E_TOKEN" "linux/tls/pcapng"
 }
 
-case_text_pcapng() {
+case_text_pcapng() (
     local capture_log="$WORK_DIR/decrypt.ecapture.log"
     local operational_log="$WORK_DIR/decrypt.operational.log"
     local event_file="$WORK_DIR/decrypt.events.log"
     local pcap_file="$WORK_DIR/decrypt.pcapng"
     local typed_log="$WORK_DIR/decrypt.ecaptureq.log"
-    local port=$((30000 + RANDOM % 20000))
-    local endpoint="ws://127.0.0.1:${port}/"
+    # Keep a second subscriber through Close 1000. The metadata assertion
+    # client finishes as soon as it verifies the live TLS 1.3 exchange.
+    local drained="$WORK_DIR/decrypt.drained"
+    start_output_receiver ws "$drained" || return 1
+    local endpoint="$OUTPUT_RECEIVER_URI"
     "$WORK_DIR/helpers/ecaptureq_assert" --server "$endpoint" --ready-file "$typed_log.ready" --format text --sensitive \
         --token "$E2E_TOKEN" --args-token "$E2E_TOKEN" --pid-file "$WORK_DIR/decrypt.client.pid" \
         --tls-metadata="${E2E_REQUIRE_TLS_METADATA:-false}" >"$typed_log" 2>&1 &
     local typed_pid=$!
+    trap '
+        stop_capture || true
+        stop_output_receiver || true
+        if [[ -n "${typed_pid:-}" ]]; then
+            kill -TERM "$typed_pid" 2>/dev/null || true
+            wait "$typed_pid" 2>/dev/null || true
+        fi
+    ' EXIT
     start_capture "$capture_log" tls --libssl "$OPENSSL_LIB" --model text \
         --output "$operational_log.logs.jsonl" --output "$event_file.events.jsonl" --ifname lo \
-        --pcapfile "$pcap_file" --stream-listen "$endpoint" "tcp port $TLS_SERVER_PORT" || {
-        kill -TERM "$typed_pid" 2>/dev/null || true
-        wait "$typed_pid" 2>/dev/null || true
-        return 1
-    }
+        --pcapfile "$pcap_file" --stream-listen "$endpoint" "tcp port $TLS_SERVER_PORT" || return 1
     wait_for_receiver_ready "$typed_log.ready" "$typed_pid" || return 1
-    if ! run_openssl_request tls13 "$WORK_DIR/decrypt.client.log" "$WORK_DIR/decrypt.client.pid"; then
-        stop_capture
-        kill -TERM "$typed_pid" 2>/dev/null || true
-        wait "$typed_pid" 2>/dev/null || true
-        return 1
-    fi
-    if ! wait_for_file_contains "$event_file" "$E2E_TOKEN" "live decrypted HTTP response"; then
-        stop_capture
-        kill -TERM "$typed_pid" 2>/dev/null || true
-        wait "$typed_pid" 2>/dev/null || true
-        return 1
-    fi
-    if ! run_openssl_request tls12 "$WORK_DIR/decrypt.tls12.client.log"; then
-        stop_capture
-        kill -TERM "$typed_pid" 2>/dev/null || true
-        wait "$typed_pid" 2>/dev/null || true
-        return 1
-    fi
+    run_openssl_request tls13 "$WORK_DIR/decrypt.client.log" "$WORK_DIR/decrypt.client.pid" || return 1
+    wait_for_file_contains "$event_file" "$E2E_TOKEN" "live decrypted HTTP response" || return 1
+    # TC sees this connection, but the system library is outside the private
+    # libssl uprobe. Its missing secrets must not abort the final healthy pair.
+    OPENSSL_CLIENT="$SYSTEM_OPENSSL_CLIENT" run_openssl_request tls13 "$WORK_DIR/decrypt.unkeyed.client.log" || return 1
+    run_openssl_request tls12 "$WORK_DIR/decrypt.tls12.client.log" || return 1
     local typed_status=0
+    # Stop immediately after the final exchange, without a settling sleep.
+    stop_capture INT || return 1
+    stop_output_receiver || return 1
     wait "$typed_pid" || typed_status=$?
-    sleep 2
-    stop_capture
+    typed_pid=""
     if ((typed_status != 0)); then
         log_error "Strict decrypted eCaptureQ client failed"
         # Only fixture diagnostics are public; never dump captured events/argv.
@@ -352,6 +349,16 @@ case_text_pcapng() {
     assert_file_contains "$typed_log" \
         "PROCESS_LOG=1 EVENT=1 FORMAT=CAPTURE_FORMAT_TEXT METADATA=1" \
         "typed decrypted event result" || return 1
+    if [[ "$(grep -Fc 'Some connections could not be fully decoded' "$operational_log")" != 1 ]]; then
+        log_error "Expected one shutdown warning for the unkeyed connection"
+        return 1
+    fi
+    if ! cmp -s "$event_file" "$drained" ||
+        [[ "$(grep -Ec 'http/(1\.1|2) request .*host=' "$drained")" != 2 ]] ||
+        [[ "$(grep -Ec 'http/(1\.1|2) response .*host=' "$drained")" != 2 ]]; then
+        log_error "Expected both HTTP exchanges in order in JSONL and the drained subscription"
+        return 1
+    fi
     assert_no_capture_errors "$capture_log" || return 1
     assert_file_contains "$event_file" "$E2E_TOKEN" "decrypted HTTP response" || return 1
     grep -Eq 'http/(1\.1|2) request .*host="[^"]+"' "$event_file" || return 1
@@ -361,7 +368,7 @@ case_text_pcapng() {
     assert_pcapng "$pcap_file" || return 1
     assert_http_event_timestamps_current "$event_file" "linux/tls/text-pcapng" || return 1
     assert_pcapng_plaintext_preview "$pcap_file" "$E2E_TOKEN" "linux/tls/text-pcapng" || return 1
-}
+)
 
 case_text_key_update() {
     local suite="$1"
