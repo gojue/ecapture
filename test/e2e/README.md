@@ -14,7 +14,11 @@ entry points:
   verify TLS 1.2 and 1.3, and independently decrypt the optional pcapng with
   tshark using its embedded DSB. They also check current HTTP event timestamps.
   OpenSSL also checks the sensitive reconstructed event through the v2
-  subscription service. All three modules' live HTTP cases omit `--text-source` to verify the default `pcapng`
+  subscription service. A connection without captured secrets between two
+  healthy HTTP exchanges must produce one shutdown warning. A second subscriber
+  drains through Close 1000 after SIGINT and must match both healthy exchanges
+  in the final JSON Lines output.
+  All three modules' live HTTP cases omit `--text-source` to verify the default `pcapng`
   source. GnuTLS also verifies labeled stdout with a simultaneous JSON file destination. Hook-specific
   Linux and Android cases explicitly select `--text-source hook`. The CLI edge
   signal-only cases also retain hook capture: they generate no packets, while

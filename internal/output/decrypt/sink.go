@@ -50,6 +50,7 @@ func Register(ctx context.Context, fail func(error), dispatcher domain.EventDisp
 	if err != nil {
 		return err
 	}
+	sink.log = logger
 
 	packetHandler, err := handlers.NewLowLatencyPcapngHandler(sink, ifName, filter, logger)
 	if err != nil {
@@ -90,11 +91,63 @@ type Sink struct {
 	closeOnce  sync.Once
 	closeErr   error
 	sequence   atomic.Uint64
+
+	log                *logger.Logger
+	connectionFailures bool // written by the SDK worker, read after done
 }
 
 const shutdownTimeout = 5 * time.Second
 
 type streamDecrypt func(context.Context, io.ReadCloser, func(*types.DecryptedPacket) error, types.DecryptOptions) error
+
+// A concurrent Close can begin after the SDK has already stopped consuming
+// input. Only a read of the writer's EOF proves that it reached the boundary.
+type streamInput struct {
+	*io.PipeReader
+	eof bool
+}
+
+func (r *streamInput) Read(p []byte) (int, error) {
+	n, err := r.PipeReader.Read(p)
+	if err == io.EOF { //nolint:errorlint // A wrapped failure is not the pipe's clean EOF.
+		r.eof = true
+	}
+	return n, err
+}
+
+// The pinned SDK joins the engine result, emit error and cancellation. Only
+// accept its isolated connection group, never an additional sibling failure.
+func connectionFailuresOnly(err error) bool {
+	if !errors.Is(err, decryptor.ErrConnectionFailures) ||
+		errors.Is(err, decryptor.ErrPipelineFailure) || errors.Is(err, decryptor.ErrEmitFailed) ||
+		errors.Is(err, decryptor.ErrStreamCanceled) || errors.Is(err, sdkcrypto.ErrKeyLogResourceLimit) {
+		return false
+	}
+	type group interface{ Unwrap() []error }
+	for err != nil {
+		if err == decryptor.ErrConnectionFailures { //nolint:errorlint // Match this node, not a descendant.
+			return true
+		}
+		joined, ok := err.(group)
+		if !ok {
+			err = errors.Unwrap(err)
+			continue
+		}
+		parts := joined.Unwrap()
+		if len(parts) == 1 {
+			err = parts[0]
+			continue
+		}
+		// DecryptorEngine.connectionError wraps the marker and a joined
+		// list of connection-local causes. Unknown layouts fail closed.
+		if len(parts) == 2 && parts[0] == decryptor.ErrConnectionFailures { //nolint:errorlint // Exact group marker.
+			details, ok := parts[1].(group)
+			return ok && len(details.Unwrap()) > 0
+		}
+		return false
+	}
+	return false
+}
 
 func NewSink(eventAddr, pcapAddr string, rotation *writers.RotateConfig, eventSinks []domain.CapturedEventSink, options types.DecryptOptions) (*Sink, error) {
 	return newSink(context.Background(), nil, eventAddr, pcapAddr, rotation, eventSinks, false, options, decryptor.DecryptPcapngStreamWithOptions)
@@ -144,10 +197,11 @@ func newSink(parent context.Context, fail func(error), eventAddr, pcapAddr strin
 		}
 	})
 	go func() {
-		err := run(ctx, pipeReader, func(packet *types.DecryptedPacket) (emitErr error) {
+		input := &streamInput{PipeReader: pipeReader}
+		err := run(ctx, input, func(packet *types.DecryptedPacket) (emitErr error) {
 			defer func() {
 				if emitErr != nil {
-					sink.Fail(emitErr)
+					sink.Fail(fmt.Errorf("%w: %w", decryptor.ErrEmitFailed, emitErr))
 				}
 			}()
 			if err := sink.Err(); err != nil {
@@ -179,10 +233,11 @@ func newSink(parent context.Context, fail func(error), eventAddr, pcapAddr strin
 		sink.mu.Lock()
 		closing := sink.closed
 		sink.mu.Unlock()
-		// Only a locally initiated EOF is normal. A returned API is no longer
-		// a usable pipeline, whatever connection errors its result contains.
-		// An aggregate containing EOF can also contain a real failure.
-		if !closing || (err != nil && err != io.EOF) { //nolint:errorlint // Only the exact expected EOF is normal.
+		switch {
+		case closing && input.eof && (err == nil || err == io.EOF): //nolint:errorlint // Never ignore an aggregate containing EOF.
+		case closing && input.eof && connectionFailuresOnly(err):
+			sink.connectionFailures = true
+		default:
 			if err == nil {
 				err = io.ErrUnexpectedEOF
 			}
@@ -243,6 +298,14 @@ func (s *Sink) Fail(err error) {
 	switch {
 	case errors.Is(err, sdkcrypto.ErrKeyLogResourceLimit):
 		reason = "keylog import resource limit exceeded"
+	case errors.Is(err, decryptor.ErrEmitFailed):
+		reason = "decrypted event output failed"
+	case errors.Is(err, decryptor.ErrStreamCanceled):
+		reason = "decryption stream canceled"
+	case errors.Is(err, decryptor.ErrPipelineFailure):
+		reason = "pcapng input failed"
+	case errors.Is(err, decryptor.ErrConnectionFailures):
+		reason = "stream terminated with connection failures"
 	case errors.Is(err, context.DeadlineExceeded):
 		reason = "shutdown deadline exceeded"
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
@@ -365,6 +428,9 @@ func (s *Sink) Close() error {
 		failure := s.failure
 		s.mu.Unlock()
 		s.closeErr = captureerrors.JoinCleanup(failure, outputErr)
+		if s.closeErr == nil && s.connectionFailures && s.log != nil {
+			s.log.Warn().Msg("Some connections could not be fully decoded")
+		}
 	})
 	return s.closeErr
 }

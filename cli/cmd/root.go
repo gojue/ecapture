@@ -538,7 +538,9 @@ func runProbe(probeType factory.ProbeType, probeConfig domain.Configuration) (ru
 				logger.Warn().Msg("reload stopper channel closed.")
 			}
 			runErr = active.close()
-			logger.Info().Msg("bye bye.")
+			if runErr == nil {
+				logger.Info().Msg("bye bye.")
+			}
 			return runErr
 		case update, ok := <-reloadConfig:
 			if !ok {

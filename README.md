@@ -187,6 +187,10 @@ The decryptor waits for TLS secrets that may appear in a DSB after the
 corresponding packets. HTTP/3 over QUIC v1/v2 has GoTLS test fixtures;
 support depends on the TLS backend supplying the required secrets.
 
+On shutdown, eCapture warns if some connections could not be fully decoded.
+That warning alone allows a successful exit after the remaining events drain.
+Input failures, output failures and drain timeouts still cause a nonzero exit.
+
 For a running native OpenSSL QUIC server, use
 `ecapture tls --model text --text-source pcapng -i <interface>` on the interface
 carrying its UDP traffic. In the OpenSSL 3.5.5 QUIC v1 multistream test, eCapture
