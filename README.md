@@ -321,8 +321,15 @@ Modules such as `bash`, `mysqld`, and `postgres` can also be used. You can view 
 
 ## Videos
 
-* YouTube video: [How to use eCapture v0.1.0](https://www.youtube.com/watch?v=CoDIjEQCvvA "eCapture User Manual")
-* [eCapture: supports capturing plaintext of Go TLS/HTTPS traffic](https://medium.com/@cfc4ncs/ecapture-supports-capturing-plaintext-of-golang-tls-https-traffic-f16874048269)
+### Tracing HTTPS requests with eCapture and eCaptureQ
+
+Capture HTTPS plaintext with eCapture on a rooted Android device, then use eCaptureQ to identify the sending process and destination. On Linux, compare the TLS handshakes of two clients downloading the same file.
+
+[![Watch the eCapture and eCaptureQ demo (10:00)](https://image.mux.com/02vnfrrpJRxnPt4QHn4wKwIHPLZ00xYsHdd6ESRCBmaiA/thumbnail.jpg?time=0&width=480)](https://player.mux.com/02vnfrrpJRxnPt4QHn4wKwIHPLZ00xYsHdd6ESRCBmaiA)
+
+### Related article
+
+[eCapture: supports capturing plaintext of Go TLS/HTTPS traffic](https://medium.com/@cfc4ncs/ecapture-supports-capturing-plaintext-of-golang-tls-https-traffic-f16874048269)
 
 ## eCaptureQ GUI application
 
@@ -338,15 +345,11 @@ This eCapture version requires a client with Protobuf v2 support and the
 the [receiver contract](docs/event-forward-api.md#receiving-v2); older v1
 clients cannot connect without an update.
 
+🔗 [GitHub repository](https://github.com/gojue/ecaptureq)
+
 ### Event forwarding
 
 [Event forwarding projects](./docs/event-forward.md)
-
-### Video demonstration
-
-https://github.com/user-attachments/assets/c8b7a84d-58eb-4fdb-9843-f775c97bdbfb
-
-🔗 [GitHub repository](https://github.com/gojue/ecaptureq)
 
 ### Protobuf protocols
 

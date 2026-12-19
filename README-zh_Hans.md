@@ -304,17 +304,15 @@ eCapture 还支持其他模块，例如 `bash`、`mysqld`、`nss`、`postgres` �
 
 ## 使用演示
 
+### 用 eCapture 和 eCaptureQ 追踪 HTTPS 请求
+
+在有 root 权限的 Android 设备上用 eCapture 捕获 HTTPS 明文，再用 eCaptureQ 查看发送请求的进程和目标服务器。切换到 Linux 后，对比两个客户端下载同一份文件时的 TLS 握手。
+
+[![观看 eCapture 和 eCaptureQ 演示（10:00）](https://image.mux.com/dHE9dbmwip5gDDBoby7DRi00tw00WrkoijpdRsYsMQ011c/thumbnail.jpg?time=0&width=480)](https://player.mux.com/dHE9dbmwip5gDDBoby7DRi00tw00WrkoijpdRsYsMQ011c)
+
 ### 介绍文章
 
 [eCapture：无需 CA 证书抓取 HTTPS 明文通讯](https://mp.weixin.qq.com/s/DvTClH3JmncpkaEfnTQsRg)
-
-### 视频：Linux 上使用 eCapture
-
-[![eCapture User Manual](./images/ecapture-user-manual.png)](https://www.bilibili.com/video/BV1si4y1Q74a "eCapture User Manual")
-
-### 视频：Android 上使用 eCapture
-
-[![eCapture User Manual](./images/ecapture-user-manual-on-android.png)](https://www.bilibili.com/video/BV1xP4y1Z7HB "eCapture for Android")
 
 ## eCaptureQ 图形界面程序
 
@@ -329,15 +327,11 @@ eCapture 还支持其他模块，例如 `bash`、`mysqld`、`nss`、`postgres` �
 请按[接收契约](docs/event-forward-api-zh_Hans.md)核对所用客户端版本；旧 v1 客户端
 需要更新后才能连接。
 
+🔗 [GitHub 仓库](https://github.com/gojue/ecaptureq)
+
 ### 事件转发项目
 
 [事件转发相关项目](./docs/event-forward.md)
-
-### 视频演示
-
-https://github.com/user-attachments/assets/c8b7a84d-58eb-4fdb-9843-f775c97bdbfb
-
-🔗 [GitHub 仓库](https://github.com/gojue/ecaptureq)
 
 ### Protobuf 协议说明
 
