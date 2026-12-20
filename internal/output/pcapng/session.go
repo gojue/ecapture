@@ -38,6 +38,11 @@ import (
 
 var ErrQueueFull = stderrors.New("pcapng subscription queue is full")
 
+// ErrIncompleteCapture is the cause of the error Close returns for a local
+// capture whose full packet queue dropped packets. The stream written so far
+// is valid, but it does not hold every captured packet.
+var ErrIncompleteCapture = stderrors.New("pcapng capture is incomplete")
+
 type TcPacket struct {
 	ci            gopacket.CaptureInfo
 	data          []byte
@@ -48,6 +53,16 @@ type TcPacket struct {
 const (
 	pcapFlushInterval = 2 * time.Second
 	dsbGracePeriod    = 3 * time.Second
+
+	// defaultCaptureQueueBytes bounds the packets a local capture session has
+	// accepted but not yet handed to its sink: the pending queue plus the batch
+	// held for the DSB grace period or blocked in a slow sink. Each packet is
+	// charged its data, argv and packetOverhead. A full queue drops new packets
+	// instead of growing memory without limit; DSBs are never dropped. Close
+	// reports the drops as ErrIncompleteCapture.
+	defaultCaptureQueueBytes = 256 << 20
+	packetOverhead           = 128
+	dropLogInterval          = time.Second
 )
 
 // Session serializes packets and TLS secrets into one ordered pcapng stream.
@@ -62,7 +77,10 @@ type Session struct {
 	// WritePacket must not discard a burst merely because the run loop is
 	// flushing the previous batch to disk. Keep a short critical section in the
 	// perf-reader path and wake the run loop through a coalescing notification
-	// instead of using a bounded packet channel.
+	// instead of using a bounded packet channel. Memory is still bounded:
+	// maxBufferedBytes rejects records for a network subscriber, and
+	// captureQueueBytes drops packets for a local capture whose sink cannot
+	// keep up.
 	queueMu          sync.Mutex
 	pendingPackets   []*TcPacket
 	pendingKeylogs   [][]byte
@@ -72,6 +90,13 @@ type Session struct {
 	keylogFlush      chan chan error
 	streamFlush      chan chan error
 	stopped          bool
+
+	// Local capture bound; zero leaves hand-built sessions unbounded.
+	captureQueueBytes int
+	queuedPacketBytes int
+	droppedPackets    uint64
+	dropsSinceLog     uint64
+	lastDropLog       time.Time
 
 	serveDone   chan struct{}
 	packetCount int
@@ -124,7 +149,8 @@ func NewLowLatencySession(sink writers.ByteSink, snaplen uint32, ifName, filter 
 
 // NewSubscriptionSession bounds memory retained by an individual network
 // subscriber, including packets already moved from the queue to an encoder
-// batch. Local capture sessions retain their existing lossless queue behavior.
+// batch, and rejects a record that does not fit with ErrQueueFull. Local
+// capture sessions instead drop new packets beyond defaultCaptureQueueBytes.
 func NewSubscriptionSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, logger *lger.Logger, maxBytes int) (*Session, error) {
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("subscription queue limit must be positive")
@@ -186,6 +212,9 @@ func newSession(sink writers.ByteSink, snaplen uint32, ifName, filter string, lo
 		logger:      logger,
 	}
 	pw.maxBufferedBytes = maxBytes
+	if maxBytes == 0 {
+		pw.captureQueueBytes = defaultCaptureQueueBytes
+	}
 	go pw.serve(flushInterval, gracePeriod)
 	return pw, nil
 }
@@ -235,14 +264,38 @@ func (pw *Session) queuePacket(data []byte, timestamp time.Time, args []byte, tr
 		InterfaceIndex: 0,
 	}
 
+	size := len(data) + len(args) + packetOverhead
 	pw.queueMu.Lock()
 	if pw.stopped {
 		pw.queueMu.Unlock()
 		return errors.New(errors.ErrCodeEventDispatch, "pcapng session is closed")
 	}
-	if !pw.reserveBufferedLocked(len(data) + len(args) + 128) {
+	if !pw.reserveBufferedLocked(size) {
 		pw.queueMu.Unlock()
 		return ErrQueueFull
+	}
+	if pw.captureQueueBytes > 0 {
+		if size > pw.captureQueueBytes-pw.queuedPacketBytes {
+			// Drop the newest packet. An error would be logged by the
+			// dispatcher for every packet, so report drops out of band.
+			pw.droppedPackets++
+			pw.dropsSinceLog++
+			now := time.Now()
+			var dropped, total uint64
+			if pw.lastDropLog.IsZero() || now.Sub(pw.lastDropLog) >= dropLogInterval {
+				dropped, total = pw.dropsSinceLog, pw.droppedPackets
+				pw.dropsSinceLog = 0
+				pw.lastDropLog = now
+			}
+			pw.queueMu.Unlock()
+			if dropped != 0 && pw.logger != nil {
+				pw.logger.Warn().Uint64("dropped", dropped).Uint64("total_dropped", total).
+					Int("queue_bytes", pw.captureQueueBytes).
+					Msg("pcapng packet queue full, the output cannot keep up; dropping new packets")
+			}
+			return nil
+		}
+		pw.queuedPacketBytes += size
 	}
 	pw.pendingPackets = append(pw.pendingPackets, &TcPacket{ci: captureInfo, data: append([]byte(nil), data...), args: append([]byte(nil), args...), argsTruncated: truncated})
 	pw.queueMu.Unlock()
@@ -280,6 +333,29 @@ func (pw *Session) releaseBuffered(size int) {
 	pw.queueMu.Lock()
 	pw.bufferedBytes -= size
 	pw.queueMu.Unlock()
+}
+
+// releasePacket returns an encoded packet's charge to both queue bounds.
+func (pw *Session) releasePacket(packet *TcPacket) {
+	if pw.maxBufferedBytes == 0 && pw.captureQueueBytes == 0 {
+		return
+	}
+	size := len(packet.data) + len(packet.args) + packetOverhead
+	pw.queueMu.Lock()
+	if pw.maxBufferedBytes != 0 {
+		pw.bufferedBytes -= size
+	}
+	if pw.captureQueueBytes != 0 {
+		pw.queuedPacketBytes -= size
+	}
+	pw.queueMu.Unlock()
+}
+
+// DroppedPackets returns how many packets a full local capture queue dropped.
+func (pw *Session) DroppedPackets() uint64 {
+	pw.queueMu.Lock()
+	defer pw.queueMu.Unlock()
+	return pw.droppedPackets
 }
 
 func (pw *Session) takePendingData() ([]*TcPacket, [][]byte) {
@@ -413,7 +489,7 @@ func (pw *Session) serve(flushInterval, gracePeriod time.Duration) {
 
 			// reset counter, and reset tcPackets array
 			i = 0
-			pw.tcPackets = pw.tcPackets[:0]
+			pw.resetBatch()
 			dsbGraceDeadline = time.Time{}
 		case <-pw.queueReady:
 			if pw.maxBufferedBytes > 0 {
@@ -458,7 +534,7 @@ func (pw *Session) serve(flushInterval, gracePeriod time.Duration) {
 					pw.packetCount += n
 				}
 				flushErr = stderrors.Join(flushErr, err)
-				pw.tcPackets = pw.tcPackets[:0]
+				pw.resetBatch()
 				i = 0
 				dsbGraceDeadline = time.Time{}
 			} else {
@@ -500,6 +576,13 @@ func (pw *Session) drainOnShutdown() error {
 	return pw.flushStream()
 }
 
+// resetBatch empties the encoder batch for reuse. Truncating alone would keep
+// every processed packet reachable through the backing array.
+func (pw *Session) resetBatch() {
+	clear(pw.tcPackets)
+	pw.tcPackets = pw.tcPackets[:0]
+}
+
 // savePcapng writes all buffered packets and flushes the encoded stream.
 func (pw *Session) savePcapng() (i int, err error) {
 	// TC events can arrive from different per-CPU perf buffers out of timestamp
@@ -508,9 +591,13 @@ func (pw *Session) savePcapng() (i int, err error) {
 	sort.SliceStable(pw.tcPackets, func(i, j int) bool {
 		return pw.tcPackets[i].ci.Timestamp.Before(pw.tcPackets[j].ci.Timestamp)
 	})
-	for _, packet := range pw.tcPackets {
+	for index, packet := range pw.tcPackets {
 		err = pw.writePacket(packet)
-		pw.releaseBuffered(len(packet.data) + len(packet.args) + 128)
+		pw.releasePacket(packet)
+		// The charge is gone, so the buffer must not outlive it: a sink that
+		// blocks later in this batch would otherwise retain the whole batch
+		// while the released capacity fills up with new packets.
+		pw.tcPackets[index] = nil
 		i++
 		if err != nil {
 			return
@@ -665,14 +752,32 @@ func (pw *Session) Close() error {
 	// Wait for the run goroutine to finish all pending writes.
 	// This ensures no concurrent access to the NgWriter after this point.
 	<-pw.serveDone
+	// Dropped packets make the capture partial even when every accepted
+	// packet was written, so the owner must not see a successful close. This
+	// single summary replaces a dispatcher error for every dropped packet. It
+	// is also logged here because an owner that reports a pipeline failure
+	// does not render the errors joined to it.
+	var incomplete error
+	if dropped := pw.DroppedPackets(); dropped != 0 {
+		if pw.logger != nil {
+			pw.logger.Warn().Uint64("total_dropped", dropped).Int("queue_bytes", pw.captureQueueBytes).
+				Msg("pcapng capture is incomplete: packets were dropped because the output could not keep up")
+		}
+		incomplete = errors.Wrap(errors.ErrCodeEventDispatch,
+			fmt.Sprintf("dropped %d packets because the output could not keep up with the %d-byte packet queue", dropped, pw.captureQueueBytes),
+			ErrIncompleteCapture)
+	}
 
 	// Final flush to ensure all data reaches the underlying sink.
 	var closeErrors []error
 	if err := pw.currentServeError(); err != nil {
 		pw.closeErr = err
-		return err
+		if incomplete != nil {
+			pw.closeErr = stderrors.Join(err, incomplete)
+		}
+		return pw.closeErr
 	}
-	closeErrors = append(closeErrors, pw.flushStream())
+	closeErrors = append(closeErrors, pw.flushStream(), incomplete)
 	if pw.packetCount == 0 {
 		closeErrors = append(closeErrors, errors.Wrap(errors.ErrCodeEventNotReady, "nothing captured, please check your network interface, see \"ecapture tls -h\" for more information.", nil))
 	}
@@ -711,6 +816,7 @@ func (pw *Session) recordServeError(err error) {
 	pw.pendingPackets = nil
 	pw.pendingKeylogs = nil
 	pw.bufferedBytes = 0
+	pw.queuedPacketBytes = 0
 	pw.queueMu.Unlock()
 	pw.tcPackets = nil
 }
@@ -739,6 +845,8 @@ func nullTerminatedString(data []byte) string {
 // IsEmptyCapture reports whether err is only the "nothing captured" notice
 // that Close returns for a session that encoded no packet. That notice is not
 // an output failure: a caller may log it and treat the capture as finished.
+// A capture that dropped packets (ErrIncompleteCapture) is never reported as
+// empty.
 func IsEmptyCapture(err error) bool {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, child := range joined.Unwrap() {

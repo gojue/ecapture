@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,8 @@ import (
 	"github.com/gojue/ecapture/v2/internal/domain"
 	captureerrors "github.com/gojue/ecapture/v2/internal/errors"
 	"github.com/gojue/ecapture/v2/internal/logger"
+	"github.com/gojue/ecapture/v2/internal/output/pcapng"
+	"github.com/gojue/ecapture/v2/internal/probe/base/handlers"
 )
 
 func TestMessageEnvelopePreservesProcessAndRepresentation(t *testing.T) {
@@ -1069,4 +1072,92 @@ func TestSinkFailureDuringConcurrentDeliveryAndClose(t *testing.T) {
 	if failures.Load() != 1 {
 		t.Fatal("terminal failure not reported exactly once")
 	}
+}
+
+// The decrypted-text path feeds the SDK through the same bounded packet queue
+// as a native capture. An SDK that stops reading its input (its plaintext
+// output is slow) must make the session drop packets at the 256 MiB bound,
+// keep the pipeline alive, and fail the handler's Close with the drop count.
+func TestSinkSlowConsumerBoundsPacketQueue(t *testing.T) {
+	if testing.Short() {
+		t.Skip("allocates the 256 MiB production queue")
+	}
+	retained := func() int64 {
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return int64(stats.HeapAlloc)
+	}
+	base := retained()
+	release := make(chan struct{})
+	var stall atomic.Bool
+	var consumed atomic.Int64
+	var failures atomic.Int64
+	var logs bytes.Buffer
+	sink, err := newSink(context.Background(), func(error) { failures.Add(1) }, filepath.Join(t.TempDir(), "plain"), "", nil, nil, false, types.DecryptOptions{},
+		func(_ context.Context, input io.ReadCloser, _ func(*types.DecryptedPacket) error, _ types.DecryptOptions) error {
+			// Read the pcapng header, then stop reading until released.
+			buf := make([]byte, 32<<10)
+			for {
+				if stall.Load() {
+					<-release
+				}
+				n, err := input.Read(buf)
+				consumed.Add(int64(n))
+				if err != nil {
+					return err
+				}
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := handlers.NewLowLatencyPcapngHandler(sink, "lo", "", logger.New(&logs, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := handler.Session()
+	stall.Store(true)
+
+	// Session charge: frame bytes plus 128 bytes of per-packet overhead.
+	const frame, limit = 1514, 256 << 20
+	const capacity = limit / (frame + 128)
+	const offered = 2 * capacity
+	packet := make([]byte, frame)
+	for i := range offered {
+		if err := session.WritePacket(packet, time.Unix(1700000000, int64(i))); err != nil {
+			t.Fatalf("WritePacket on a full queue = %v, want a counted drop", err)
+		}
+	}
+	// The encoder buffers a few packets before the pipe blocks and the
+	// consumer takes one more read; their charge is released, so slightly
+	// more than capacity can be accepted.
+	dropped := int(session.DroppedPackets())
+	if dropped > offered-capacity || dropped < offered-capacity-32 {
+		t.Fatalf("DroppedPackets() = %d, want about %d", dropped, offered-capacity)
+	}
+	stalled := retained() - base
+	if stalled > limit+limit/8 {
+		t.Fatalf("stalled SDK input retains %d heap bytes for a %d-byte bound", stalled, limit)
+	}
+	if sink.Err() != nil || failures.Load() != 0 {
+		t.Fatalf("dropped packets terminated the pipeline: %v", sink.Err())
+	}
+
+	close(release)
+	closeErr := handler.Close()
+	if !errors.Is(closeErr, pcapng.ErrIncompleteCapture) || !strings.Contains(closeErr.Error(), fmt.Sprintf("dropped %d packets", dropped)) {
+		t.Fatalf("handler Close = %v, want ErrIncompleteCapture reporting %d dropped packets", closeErr, dropped)
+	}
+	if again := handler.Close(); again == nil || again.Error() != closeErr.Error() {
+		t.Fatalf("repeated Close = %v, want %v", again, closeErr)
+	}
+	if failures.Load() != 0 || consumed.Load() < int64(offered-dropped)*frame {
+		t.Fatalf("SDK input received %d bytes for %d accepted packets (failures %d)", consumed.Load(), offered-dropped, failures.Load())
+	}
+	if bytes.Contains(logs.Bytes(), []byte("ERR")) {
+		t.Fatalf("dropped packets were logged as errors: %s", logs.String())
+	}
+	t.Logf("offered %d packets, dropped %d, retained %d MiB heap while stalled, %d queue-full warnings; handler Close: %v",
+		offered, dropped, stalled>>20, bytes.Count(logs.Bytes(), []byte("pcapng packet queue full")), closeErr)
 }
