@@ -59,6 +59,7 @@ const (
 	LinuxDefaultFilename320 = "linux_default_3_2"
 	LinuxDefaultFilename330 = "linux_default_3_3"
 	LinuxdDfaultFilename340 = "linux_default_3_4"
+	LinuxDefaultFilename40  = "linux_default_4_0"
 	AndroidDefaultFilename  = "android_default"
 
 	OpenSslVersionLen = 30 // openssl version string length
@@ -302,6 +303,9 @@ func init() {
 		// 2026-06-15 经确认， 4.0.0 ~ 4.0.1 的 偏移地址跟 3.5.0 是一样的，所以 4.0.0 也使用 openssl_3_5_0_kern.o 的偏移地址
 		sslVersionBpfMap[fmt.Sprintf("openssl 4.0.%d", ch)] = "openssl_3_5_0_kern.o"
 	}
+
+	// Fallback default for libssl.so.4 when the version string cannot be detected.
+	sslVersionBpfMap[LinuxDefaultFilename40] = "openssl_3_5_0_kern.o"
 
 	// openssl 1.1.0a - 1.1.0l
 	for ch := 'a'; ch <= MaxSupportedOpenSSL110Version; ch++ {

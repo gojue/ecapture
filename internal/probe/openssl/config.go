@@ -349,29 +349,13 @@ func (c *Config) getSslBpfFile(soPath, sslVersion string) error {
 	}
 
 	if goerrors.Is(err, ErrProbeOpensslVerNotFound) {
-		// 未找到版本号， try libcrypto.so.x
-		if strings.Contains(soPath, "libssl.so.3") {
-			//c.Logger().Warn().Err(err).Str("soPath", soPath).Msg("OpenSSL/BoringSSL version not found.")
-			//c.Logger().Warn().Msg("Try to detect libcrypto.so.3. If you have doubts, See https://github.com/gojue/ecapture/discussions/675 for more information.")
-
-			// 从 libssl.so.3 中获取 libcrypto.so.3 的路径
-			var libcryptoName = "libcrypto.so.3"
-			var imd []string
-			imd, err = getImpNeeded(soPath)
-			if err == nil {
-				for _, im := range imd {
-					// 匹配 包含 libcrypto.so 字符的动态链接库库名
-					if strings.Contains(im, "libcrypto.so") {
-						libcryptoName = im
-						break
-					}
-				}
-			}
-			soPath = strings.Replace(soPath, "libssl.so.3", libcryptoName, 1)
-			//c.Logger().Info().Str("soPath", soPath).Str("imported", libcryptoName).Msg("Try to detect imported libcrypto.so ")
-			verString, err = detectOpenssl(soPath)
+		// The version string lives in libcrypto on several distributions
+		// (e.g. Fedora), so retry detection against the sibling libcrypto of
+		// any libssl.so* path, not only libssl.so.3.
+		// soPath keeps naming libssl: the path-based default below keys on it.
+		if fallbackPath, ok := libcryptoFallbackPath(soPath); ok {
+			verString, err = detectOpenssl(fallbackPath)
 			if err != nil && !goerrors.Is(err, ErrProbeOpensslVerNotFound) {
-				//c.Logger().Warn().Err(err).Str("soPath", soPath).Str("imported", libcryptoName).Msgf("OpenSSL(libcrypto.so.3) version not found.%s", fmt.Sprintf(OpensslNoticeUsedDefault, OpensslNoticeVersionGuideLinux))
 				return err
 			}
 		}
@@ -554,6 +538,36 @@ func getImpNeeded(soPath string) ([]string, error) {
 	return importedNeeded, nil
 }
 
+// libcryptoFallbackPath maps a libssl.so* path to its sibling libcrypto
+// library. Several distributions (e.g. Fedora) keep the OpenSSL version string
+// in libcrypto only, so detection retries there. The sibling soname comes from
+// DT_NEEDED when available and mirrors the libssl suffix otherwise.
+func libcryptoFallbackPath(soPath string) (string, bool) {
+	base := filepath.Base(soPath)
+	if !strings.HasPrefix(base, "libssl.so") {
+		return "", false
+	}
+	mirrored := filepath.Join(filepath.Dir(soPath), "libcrypto.so"+strings.TrimPrefix(base, "libssl.so"))
+
+	candidates := make([]string, 0, 2)
+	if needed, err := getImpNeeded(soPath); err == nil {
+		for _, im := range needed {
+			if strings.Contains(im, "libcrypto.so") {
+				candidates = append(candidates, filepath.Join(filepath.Dir(soPath), im))
+				break
+			}
+		}
+	}
+	candidates = append(candidates, mirrored)
+
+	for _, candidate := range candidates {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
 func (c *Config) downgradeOpensslVersion(ver string, soPath string) (string, bool) {
 	var candidates []string
 	// 未找到时，逐步截取ver查找最相近的
@@ -574,12 +588,17 @@ func (c *Config) downgradeOpensslVersion(ver string, soPath string) (string, boo
 		}
 	}
 	var bpfFile string
-	if strings.Contains(soPath, "libssl.so.3") {
+	switch {
+	case strings.Contains(soPath, "libssl.so.4"):
+		// OpenSSL 4.0 shares the 3.5.x offsets.
+		c.SslVersion = LinuxDefaultFilename40
+		bpfFile = sslVersionBpfMap[LinuxDefaultFilename40]
+	case strings.Contains(soPath, "libssl.so.3"):
 		c.SslVersion = LinuxDefaultFilename30
-		bpfFile, _ = sslVersionBpfMap[LinuxDefaultFilename30]
-	} else {
+		bpfFile = sslVersionBpfMap[LinuxDefaultFilename30]
+	default:
 		c.SslVersion = LinuxDefaultFilename111
-		bpfFile, _ = sslVersionBpfMap[LinuxDefaultFilename111]
+		bpfFile = sslVersionBpfMap[LinuxDefaultFilename111]
 	}
 	return bpfFile, false
 }
