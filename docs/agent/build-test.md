@@ -30,7 +30,7 @@ environment rather than assuming a host or path.
 
 Key build requirements:
 
-- Go 1.26.0 or newer;
+- Go 1.26.12 or newer;
 - GNU Make and Bash, Git, `ar`, `file`, GNU sed, and pkg-config;
 - Clang >= 9 plus `llc` and `bpftool` (CI uses LLVM/Clang 14);
 - GCC or an architecture cross-GCC as needed;

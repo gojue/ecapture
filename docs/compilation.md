@@ -32,7 +32,7 @@ macOS and Windows are editing environments only.
 
 **prerequisites**
 
-* golang 1.26.0 or newer
+* golang 1.26.12 or newer
 * clang 9.0 or newer
 * cmake 3.18.4 or newer
 * clang backend: llvm 9.0 or newer

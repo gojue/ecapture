@@ -40,7 +40,7 @@
 
 ## 工具链版本
 
-* golang 1.26.0 以上
+* golang 1.26.12 以上
 * clang 9.0 以上
 * cmake 3.18.4 以上
 * clang backend: llvm 9.0 以上

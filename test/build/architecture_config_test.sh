@@ -249,6 +249,20 @@ fi
 fake_tools="$(mktemp -d "${TMPDIR:-/tmp}/ecapture-llvm-version-test.XXXXXX")"
 trap 'rm -rf -- "$fake_tools"' EXIT
 
+# Exercise the full version reported by Go, including its patch number.
+cat > "$fake_tools/go" <<'EOF'
+#!/bin/sh
+printf 'go version go%s linux/amd64\n' "$TEST_GO_VERSION"
+EOF
+chmod +x "$fake_tools/go"
+minimum_go=$(awk '$1 == "go" {print $2; exit}' go.mod)
+TEST_GO_VERSION="$minimum_go" PATH="$fake_tools:$PATH" make -s -o .check_go .checkver_go
+if TEST_GO_VERSION=1.26.11 PATH="$fake_tools:$PATH" make -s -o .check_go .checkver_go >"$fake_tools/go.log" 2>&1; then
+    echo 'Go 1.26.11 unexpectedly passed the minimum version check' >&2
+    exit 1
+fi
+grep -Fq "Go $minimum_go or newer is required, found 1.26.11" "$fake_tools/go.log"
+
 fake_sysroot="$fake_tools/sysroot"
 fake_target_root="$fake_tools/loongarch64-linux-gnu"
 fake_runtime="$fake_tools/runtime"
