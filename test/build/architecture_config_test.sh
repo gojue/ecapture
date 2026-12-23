@@ -413,4 +413,34 @@ if PATH="$fake_tools:/usr/bin:/bin" \
     exit 1
 fi
 
+# Exercise Kbuild's recursive make and per-object flags without compiling a kernel.
+kernel="$fake_tools/kernel"
+mkdir -p "$kernel"/{scripts,include/linux,mm,drivers}
+cp builder/{prepare-loong64-kernel.sh,loong64-toolchain.sh} "$fake_tools/"
+for stub in check-build-environment.sh pahole kernel/scripts/config; do
+    ln -s /bin/true "$fake_tools/$stub"
+done
+cat >"$kernel/Makefile" <<'EOF'
+kernelversion:
+	@echo $(TEST_KERNEL_VERSION)
+defconfig olddefconfig:
+	@:
+vmlinux:
+	@$(MAKE) -s mm/memory.o drivers/memory.o mm/other.o
+mm/memory.o drivers/memory.o mm/other.o:
+	@printf '%s' '$(strip $(KCFLAGS) $(CFLAGS_$(notdir $@)))' > $@.flags
+EOF
+echo 'static inline size_t folio_size(struct folio *folio)' >"$kernel/include/linux/mm.h"
+echo '*end = addr + min(upper - addr, folio_size(folio) - offset);' >"$kernel/mm/memory.c"
+check_folio_flags() {
+    TEST_KERNEL_VERSION="$1" PATH="$fake_tools:$PATH" JOBS=1 \
+        "$fake_tools/prepare-loong64-kernel.sh" "$kernel" >/dev/null
+    [[ "$(cat "$kernel/mm/memory.o.flags")" == "$2" ]]
+    [[ ! -s "$kernel/drivers/memory.o.flags" && ! -s "$kernel/mm/other.o.flags" ]]
+}
+check_folio_flags 6.8.0 -Wno-error=incompatible-pointer-types-discards-qualifiers
+check_folio_flags 6.12.0 ''
+echo 'static inline size_t folio_size(const struct folio *folio)' >"$kernel/include/linux/mm.h"
+check_folio_flags 6.8.0 ''
+
 printf 'Architecture build configuration checks passed\n'

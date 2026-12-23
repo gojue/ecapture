@@ -99,9 +99,13 @@ builder/prepare-loong64-kernel.sh /path/to/extracted/linux-source
 ```
 
 The script uses `ARCH=loongarch LLVM=-22`, enables DWARF5 and
-`CONFIG_DEBUG_INFO_BTF`, and rejects Linux older than 6.6. During the eCapture
-build, `builder/generate-loong64-vmlinux-header.sh` verifies that the input is
-a LoongArch ELF containing `.BTF`, generates the header with bpftool, and
+`CONFIG_DEBUG_INFO_BTF`, and rejects Linux older than 6.6. Ubuntu 6.8.0-163
+passes a const folio to a non-const `folio_size()`. When the 6.8 cross-build
+detects that source combination, Clang reports the qualifier mismatch as a
+warning for `mm/memory.o` only. Other objects retain their usual error policy.
+
+During the eCapture build, `builder/generate-loong64-vmlinux-header.sh` verifies
+that the input is a LoongArch ELF containing `.BTF`, generates the header with bpftool, and
 writes an ignored source record containing the kernel version, vmlinux
 SHA-256, and bpftool version.
 
