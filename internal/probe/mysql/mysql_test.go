@@ -300,3 +300,16 @@ func TestBytecodeAssetKeys(t *testing.T) {
 		})
 	}
 }
+
+// startProbeGeneration closes a probe whose Initialize failed. MySQL fails
+// before BaseProbe.Initialize on an invalid configuration, so Close must not
+// depend on the logger that Initialize would have created.
+func TestCloseAfterFailedInitialize(t *testing.T) {
+	probe := NewProbe()
+	if err := probe.Initialize(context.Background(), nil); err == nil {
+		t.Fatal("Initialize accepted a non-MySQL configuration")
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatalf("Close after failed Initialize: %v", err)
+	}
+}
