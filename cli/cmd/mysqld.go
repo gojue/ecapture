@@ -32,7 +32,8 @@ var mysqldCmd = &cobra.Command{
 	Short: "Capture SQL queries from MySQL or MariaDB",
 	Long: `Capture SQL sent with COM_QUERY on MySQL 5.6, 5.7, and 8.0 or MariaDB 10.5 and later.
 By default, eCapture detects the dispatch_command symbol and its calling convention.
-Setting --funcname or --offset selects the MySQL 5.6/MariaDB calling convention.`,
+The calling convention is detected from the server version even when --funcname
+or --offset is set; use --mysql-version to force it.`,
 	Example: "ecapture mysqld --mysqld /usr/sbin/mysqld",
 	RunE:    mysqldCommandFunc,
 }
@@ -41,6 +42,7 @@ func init() {
 	mysqldCmd.PersistentFlags().StringVarP(&mysqlConfig.MysqlPath, "mysqld", "m", "/usr/sbin/mariadbd", "Path to the mysqld or mariadbd server executable.")
 	mysqldCmd.PersistentFlags().Uint64VarP(&mysqlConfig.Offset, "offset", "", 0, "File offset of dispatch_command in the server executable, in decimal or hexadecimal (0x...).")
 	mysqldCmd.PersistentFlags().StringVarP(&mysqlConfig.FuncName, "funcname", "f", "", "Exact ELF symbol name for dispatch_command, including any C++ name mangling.")
+	mysqldCmd.PersistentFlags().StringVar(&mysqlConfig.VersionOverride, "mysql-version", "", "Force the dispatch_command calling convention: 56 (MySQL 5.6/MariaDB), 57 or 80. Empty detects it from the server executable.")
 	mysqldCmd.PersistentFlags().BoolVar(&globalConf.PerfReorder, "perf-reorder", false, perfReorderHelp)
 	mysqldCmd.PersistentFlags().UintVar(&globalConf.PerfReorderLagMs, "perf-reorder-lag-ms", 10, perfReorderLagHelp)
 	rootCmd.AddCommand(mysqldCmd)

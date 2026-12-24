@@ -50,6 +50,23 @@ func (v MysqlVersion) String() string {
 	}
 }
 
+// dispatchCommandPattern matches the mangled dispatch_command symbol of
+// MySQL/MariaDB, e.g. _Z16dispatch_command19enum_server_commandP3THDPcjbb
+// (5.6/MariaDB) or _Z16dispatch_commandP3THDPK8COM_DATA19enum_server_command
+// (5.7/8.0).
+var dispatchCommandPattern = regexp.MustCompile(`\w+dispatch_command\w+`)
+
+// ignoredFuncName is the placeholder function name used when the probe is
+// attached by --offset instead of by symbol.
+const ignoredFuncName = "[_IGNORE_]"
+
+// Accepted values of the --mysql-version override.
+const (
+	VersionOverride56 = "56"
+	VersionOverride57 = "57"
+	VersionOverride80 = "80"
+)
+
 // Config holds the MySQL probe configuration
 type Config struct {
 	*config.BaseConfig
@@ -62,6 +79,10 @@ type Config struct {
 
 	// Function offset (if using offset instead of function name)
 	Offset uint64
+
+	// VersionOverride forces the hook ABI ("56", "57" or "80"). Empty means
+	// auto-detect from the binary. It wins over detection.
+	VersionOverride string
 
 	// MySQL version detected
 	Version MysqlVersion
@@ -83,6 +104,11 @@ func NewConfig() *Config {
 func (c *Config) Validate() error {
 	// Validate base configuration
 	if err := c.BaseConfig.ValidateTextOutput(); err != nil {
+		return err
+	}
+
+	override, err := parseVersionOverride(c.VersionOverride)
+	if err != nil {
 		return err
 	}
 
@@ -118,29 +144,6 @@ func (c *Config) Validate() error {
 		).WithContext("path", c.MysqlPath)
 	}
 
-	// If function name is provided, use it directly
-	if c.FuncName != "" && len(strings.TrimSpace(c.FuncName)) > 0 {
-		return nil
-	}
-
-	// If offset is provided, use offset instead
-	if c.Offset > 0 {
-		c.FuncName = "[_IGNORE_]"
-		return nil
-	}
-
-	// Auto-detect function name and version
-	if err := c.detectFunctionAndVersion(); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// detectFunctionAndVersion automatically detects the dispatch_command function
-// and MySQL version from the binary
-func (c *Config) detectFunctionAndVersion() error {
-	// Open the ELF file
 	elfFile, err := elf.Open(c.MysqlPath)
 	if err != nil {
 		return errors.NewConfigurationError(
@@ -152,7 +155,67 @@ func (c *Config) detectFunctionAndVersion() error {
 		_ = elfFile.Close()
 	}()
 
-	// Read dynamic symbols
+	// Function selection: an explicit --funcname or --offset wins; otherwise
+	// look up dispatch_command in the dynamic symbol table.
+	userFunc := c.FuncName != "" && len(strings.TrimSpace(c.FuncName)) > 0
+	if !userFunc {
+		if c.Offset > 0 {
+			c.FuncName = ignoredFuncName
+			userFunc = true
+		} else if err := c.detectFunction(elfFile); err != nil {
+			return err
+		}
+	}
+
+	// Version detection always runs so that --funcname/--offset keep the
+	// right hook ABI. --mysql-version wins over detection.
+	version, versionInfo := c.detectVersion(elfFile)
+	if override != MysqlVersionUnknown {
+		version = override
+		versionInfo = fmt.Sprintf("%s (--mysql-version=%s)", override.String(), strings.TrimSpace(c.VersionOverride))
+	}
+	if version == MysqlVersionUnknown {
+		if userFunc {
+			return errors.NewConfigurationError(
+				"Cannot determine MySQL version for --funcname/--offset; set --mysql-version=56|57|80",
+				fmt.Errorf("no version string or dispatch_command symbol found in binary"),
+			).WithContext("path", c.MysqlPath).
+				WithContext("funcname", c.FuncName).
+				WithContext("offset", fmt.Sprintf("0x%x", c.Offset))
+		}
+		// Auto-detected symbol but no version information: keep the
+		// historical MySQL 5.6/MariaDB default.
+		version = MysqlVersion56
+		versionInfo = "mysqld-5.6"
+	}
+	c.Version = version
+	c.VersionInfo = versionInfo
+
+	return nil
+}
+
+// parseVersionOverride parses the --mysql-version value.
+func parseVersionOverride(value string) (MysqlVersion, error) {
+	switch strings.TrimSpace(value) {
+	case "":
+		return MysqlVersionUnknown, nil
+	case VersionOverride56:
+		return MysqlVersion56, nil
+	case VersionOverride57:
+		return MysqlVersion57, nil
+	case VersionOverride80:
+		return MysqlVersion80, nil
+	default:
+		return MysqlVersionUnknown, errors.NewConfigurationError(
+			"Invalid --mysql-version value, expected 56, 57 or 80",
+			fmt.Errorf("unsupported mysql version %q", value),
+		).WithContext("mysql_version", value)
+	}
+}
+
+// detectFunction looks up the dispatch_command function in the dynamic
+// symbol table and stores it in FuncName.
+func (c *Config) detectFunction(elfFile *elf.File) error {
 	dynamicSymbols, err := elfFile.DynamicSymbols()
 	if err != nil {
 		return errors.NewConfigurationError(
@@ -161,75 +224,116 @@ func (c *Config) detectFunctionAndVersion() error {
 		).WithContext("path", c.MysqlPath)
 	}
 
-	// Look for dispatch_command function
-	// Pattern: _Z16dispatch_command19enum_server_commandP3THDPcjbb (example)
-	funcPattern := regexp.MustCompile(`\w+dispatch_command\w+`)
-	var funcName string
-
 	for _, sym := range dynamicSymbols {
-		if match := funcPattern.FindStringSubmatch(sym.Name); match != nil {
-			funcName = sym.Name
-			break
+		if dispatchCommandPattern.MatchString(sym.Name) {
+			c.FuncName = sym.Name
+			return nil
 		}
 	}
 
-	if funcName == "" {
-		return errors.NewConfigurationError(
-			"Cannot find dispatch_command function in MySQL binary",
-			fmt.Errorf("no matching function found"),
-		).WithContext("path", c.MysqlPath)
-	}
+	return errors.NewConfigurationError(
+		"Cannot find dispatch_command function in MySQL binary",
+		fmt.Errorf("no matching function found"),
+	).WithContext("path", c.MysqlPath)
+}
 
-	c.FuncName = funcName
-
-	// Default to MySQL 5.6
-	c.Version = MysqlVersion56
-	c.VersionInfo = "mysqld-5.6"
-
-	// Check if it's MySQL 5.7 or 8.0 by looking for COM_DATA in function name
-	if strings.Contains(funcName, "COM_DATA") {
-		// Read .rodata section to detect exact version
-		if rodataSection := elfFile.Section(".rodata"); rodataSection != nil {
-			if rodataData, err := rodataSection.Data(); err == nil {
-				version, versionInfo := c.detectMysqlVersion(rodataData)
-				c.Version = version
-				c.VersionInfo = versionInfo
+// detectVersion determines the MySQL hook ABI of the binary. It first looks
+// for a version string in .rodata, then infers the ABI from the
+// dispatch_command signature (COM_DATA => 5.7+, otherwise 5.6/MariaDB). The
+// configured FuncName is checked before the binary's symbol tables.
+func (c *Config) detectVersion(elfFile *elf.File) (MysqlVersion, string) {
+	if rodataSection := elfFile.Section(".rodata"); rodataSection != nil {
+		if rodataData, err := rodataSection.Data(); err == nil {
+			if version, versionInfo := c.detectMysqlVersion(rodataData); version != MysqlVersionUnknown {
+				return version, versionInfo
 			}
 		}
 	}
 
-	return nil
-}
-
-// detectMysqlVersion detects the exact MySQL version from .rodata section
-func (c *Config) detectMysqlVersion(rodataData []byte) (MysqlVersion, string) {
-	// Split by null bytes
-	parts := bytes.Split(rodataData, []byte("\x00"))
-
-	for _, part := range parts {
-		if len(part) == 0 {
-			continue
+	if c.FuncName != "" && c.FuncName != ignoredFuncName {
+		if version, versionInfo, ok := versionFromSymbol(c.FuncName); ok {
+			return version, versionInfo
 		}
+	}
 
-		// Version string should be between 8 and 15 characters
-		if len(part) > 15 || len(part) < 8 {
-			continue
+	if syms, err := elfFile.DynamicSymbols(); err == nil {
+		for _, sym := range syms {
+			if version, versionInfo, ok := versionFromSymbol(sym.Name); ok {
+				return version, versionInfo
+			}
 		}
+	}
 
-		versionStr := string(part)
-
-		// Check for MySQL 8.0
-		if strings.Contains(versionStr, "mysqld-8.") {
-			return MysqlVersion80, versionStr
-		}
-
-		// Check for MySQL 5.7
-		if strings.Contains(versionStr, "mysqld-5.7") {
-			return MysqlVersion57, versionStr
+	if syms, err := elfFile.Symbols(); err == nil {
+		for _, sym := range syms {
+			if version, versionInfo, ok := versionFromSymbol(sym.Name); ok {
+				return version, versionInfo
+			}
 		}
 	}
 
 	return MysqlVersionUnknown, ""
+}
+
+// versionFromSymbol infers the hook ABI from a dispatch_command symbol name.
+func versionFromSymbol(name string) (MysqlVersion, string, bool) {
+	if !dispatchCommandPattern.MatchString(name) {
+		return MysqlVersionUnknown, "", false
+	}
+	if strings.Contains(name, "COM_DATA") {
+		// 5.7 and 8.0 share the same COM_DATA hook ABI.
+		return MysqlVersion57, "mysqld-5.7+", true
+	}
+	return MysqlVersion56, "mysqld-5.6", true
+}
+
+// detectMysqlVersion detects the exact MySQL version from .rodata section.
+// It looks for NUL-delimited strings of 8-15 bytes containing "mysqld-8."
+// or "mysqld-5.7" and returns the first one found in section order.
+func (c *Config) detectMysqlVersion(rodataData []byte) (MysqlVersion, string) {
+	bestPos := -1
+	bestVersion := MysqlVersionUnknown
+	bestInfo := ""
+
+	for _, candidate := range []struct {
+		needle  []byte
+		version MysqlVersion
+	}{
+		{needle: []byte("mysqld-8."), version: MysqlVersion80},
+		{needle: []byte("mysqld-5.7"), version: MysqlVersion57},
+	} {
+		pos, info := findVersionString(rodataData, candidate.needle)
+		if pos >= 0 && (bestPos < 0 || pos < bestPos) {
+			bestPos = pos
+			bestVersion = candidate.version
+			bestInfo = info
+		}
+	}
+
+	return bestVersion, bestInfo
+}
+
+// findVersionString returns the start offset and content of the first
+// NUL-delimited string of 8-15 bytes that contains needle, or -1.
+func findVersionString(data, needle []byte) (int, string) {
+	from := 0
+	for from < len(data) {
+		idx := bytes.Index(data[from:], needle)
+		if idx < 0 {
+			return -1, ""
+		}
+		idx += from
+		start := bytes.LastIndexByte(data[:idx], 0) + 1
+		end := len(data)
+		if rel := bytes.IndexByte(data[idx:], 0); rel >= 0 {
+			end = idx + rel
+		}
+		if n := end - start; n >= 8 && n <= 15 {
+			return start, string(data[start:end])
+		}
+		from = end + 1
+	}
+	return -1, ""
 }
 
 // detectBinaryPathFromPid attempts to detect the MySQL binary path from a process ID
