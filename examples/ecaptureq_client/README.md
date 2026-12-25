@@ -8,7 +8,7 @@ It has no v1 fallback and does not reconnect automatically.
 ## Build and connect
 
 This directory is a separate Go module. Its local replacement points at the
-repository root. Build and test on Linux with Go 1.26.0 or newer:
+repository root. Build and test on Linux with Go 1.26.12 or newer:
 
 ```bash
 cd examples/ecaptureq_client

@@ -22,17 +22,14 @@
 	$(CMD_TOUCH) $@ # avoid target rebuilds over and over due to inexistent file
 
 
-# golang 版本检测  1.26 以上
+# Check the effective toolchain against go.mod, including the patch version.
+.PHONY: .checkver_$(CMD_GO)
 .checkver_$(CMD_GO): \
 	| .check_$(CMD_GO)
-	@if [ ${GO_VERSION_MAJ} -eq 1 ]; then
-		if [ ${GO_VERSION_MIN} -lt 26 ]; then
-			echo -n "you MUST use golang 1.26 or newer, "
-			echo "your current golang version is ${GO_VERSION}"
-			exit 1
-		fi
+	@if [[ -z "$(GO_MIN_VERSION)" ]] || ! printf '%s\n' "$(GO_MIN_VERSION)" "$(GO_VERSION)" | sort -VC; then
+		echo "Go $(GO_MIN_VERSION) or newer is required, found $(GO_VERSION)" >&2
+		exit 1
 	fi
-	touch $@
 
 # bpftool version
 .checkver_$(CMD_BPFTOOL): \

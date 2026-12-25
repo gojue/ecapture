@@ -206,9 +206,8 @@ CLANG_VERSION = $(shell $(CMD_CLANG) --version 2>/dev/null | \
 	head -1 | $(CMD_TR) -d '[:alpha:]' | $(CMD_TR) -d '[:space:]' | $(CMD_CUT) -d'.' -f1)
 
 PARALLEL = $(shell $(CMD_GREP) -c ^processor /proc/cpuinfo)
-GO_VERSION = $(shell $(CMD_GO) version 2>/dev/null | $(CMD_AWK) '{print $$3}' | $(CMD_SED) 's:go::g' | $(CMD_CUT) -d. -f1,2)
-GO_VERSION_MAJ = $(shell $(CMD_ECHO) $(GO_VERSION) | $(CMD_CUT) -d'.' -f1)
-GO_VERSION_MIN = $(shell $(CMD_ECHO) $(GO_VERSION) | $(CMD_CUT) -d'.' -f2)
+GO_VERSION = $(shell $(CMD_GO) version 2>/dev/null | $(CMD_AWK) '{sub(/^go/, "", $$3); print $$3}')
+GO_MIN_VERSION = $(shell $(CMD_AWK) '$$1 == "go" {print $$2; exit}' go.mod)
 
 # tags date info
 TAG_COMMIT := $(shell git rev-list --abbrev-commit --tags --max-count=1)

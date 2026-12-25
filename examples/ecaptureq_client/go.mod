@@ -1,6 +1,6 @@
 module github.com/gojue/ecapture/examples/ecaptureq_client
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/gojue/ecapture/v2 v2.5.2

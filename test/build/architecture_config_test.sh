@@ -249,6 +249,20 @@ fi
 fake_tools="$(mktemp -d "${TMPDIR:-/tmp}/ecapture-llvm-version-test.XXXXXX")"
 trap 'rm -rf -- "$fake_tools"' EXIT
 
+# Exercise the full version reported by Go, including its patch number.
+cat > "$fake_tools/go" <<'EOF'
+#!/bin/sh
+printf 'go version go%s linux/amd64\n' "$TEST_GO_VERSION"
+EOF
+chmod +x "$fake_tools/go"
+minimum_go=$(awk '$1 == "go" {print $2; exit}' go.mod)
+TEST_GO_VERSION="$minimum_go" PATH="$fake_tools:$PATH" make -s -o .check_go .checkver_go
+if TEST_GO_VERSION=1.26.11 PATH="$fake_tools:$PATH" make -s -o .check_go .checkver_go >"$fake_tools/go.log" 2>&1; then
+    echo 'Go 1.26.11 unexpectedly passed the minimum version check' >&2
+    exit 1
+fi
+grep -Fq "Go $minimum_go or newer is required, found 1.26.11" "$fake_tools/go.log"
+
 fake_sysroot="$fake_tools/sysroot"
 fake_target_root="$fake_tools/loongarch64-linux-gnu"
 fake_runtime="$fake_tools/runtime"
@@ -398,5 +412,35 @@ if PATH="$fake_tools:/usr/bin:/bin" \
     echo "unsupported target OS unexpectedly passed preflight" >&2
     exit 1
 fi
+
+# Exercise Kbuild's recursive make and per-object flags without compiling a kernel.
+kernel="$fake_tools/kernel"
+mkdir -p "$kernel"/{scripts,include/linux,mm,drivers}
+cp builder/{prepare-loong64-kernel.sh,loong64-toolchain.sh} "$fake_tools/"
+for stub in check-build-environment.sh pahole kernel/scripts/config; do
+    ln -s /bin/true "$fake_tools/$stub"
+done
+cat >"$kernel/Makefile" <<'EOF'
+kernelversion:
+	@echo $(TEST_KERNEL_VERSION)
+defconfig olddefconfig:
+	@:
+vmlinux:
+	@$(MAKE) -s mm/memory.o drivers/memory.o mm/other.o
+mm/memory.o drivers/memory.o mm/other.o:
+	@printf '%s' '$(strip $(KCFLAGS) $(CFLAGS_$(notdir $@)))' > $@.flags
+EOF
+echo 'static inline size_t folio_size(struct folio *folio)' >"$kernel/include/linux/mm.h"
+echo '*end = addr + min(upper - addr, folio_size(folio) - offset);' >"$kernel/mm/memory.c"
+check_folio_flags() {
+    TEST_KERNEL_VERSION="$1" PATH="$fake_tools:$PATH" JOBS=1 \
+        "$fake_tools/prepare-loong64-kernel.sh" "$kernel" >/dev/null
+    [[ "$(cat "$kernel/mm/memory.o.flags")" == "$2" ]]
+    [[ ! -s "$kernel/drivers/memory.o.flags" && ! -s "$kernel/mm/other.o.flags" ]]
+}
+check_folio_flags 6.8.0 -Wno-error=incompatible-pointer-types-discards-qualifiers
+check_folio_flags 6.12.0 ''
+echo 'static inline size_t folio_size(const struct folio *folio)' >"$kernel/include/linux/mm.h"
+check_folio_flags 6.8.0 ''
 
 printf 'Architecture build configuration checks passed\n'

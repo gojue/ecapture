@@ -99,9 +99,13 @@ builder/prepare-loong64-kernel.sh /path/to/extracted/linux-source
 ```
 
 The script uses `ARCH=loongarch LLVM=-22`, enables DWARF5 and
-`CONFIG_DEBUG_INFO_BTF`, and rejects Linux older than 6.6. During the eCapture
-build, `builder/generate-loong64-vmlinux-header.sh` verifies that the input is
-a LoongArch ELF containing `.BTF`, generates the header with bpftool, and
+`CONFIG_DEBUG_INFO_BTF`, and rejects Linux older than 6.6. Ubuntu 6.8.0-163
+passes a const folio to a non-const `folio_size()`. When the 6.8 cross-build
+detects that source combination, Clang reports the qualifier mismatch as a
+warning for `mm/memory.o` only. Other objects retain their usual error policy.
+
+During the eCapture build, `builder/generate-loong64-vmlinux-header.sh` verifies
+that the input is a LoongArch ELF containing `.BTF`, generates the header with bpftool, and
 writes an ignored source record containing the kernel version, vmlinux
 SHA-256, and bpftool version.
 
@@ -200,7 +204,7 @@ CO-RE OpenSSL/GoTLS capture on a real LoongArch kernel.
 
 ## Dedicated runner
 
-Use a dedicated Debian 13+ LoongArch64 host with kernel >= 6.6, Go 1.26+
+Use a dedicated Debian 13+ LoongArch64 host with kernel >= 6.6, Go 1.26.12+
 under `/usr/local/go`, Python 3 with Linux pidfd support, systemd, and outbound
 GitHub HTTPS access. Verify the release digest and native Node executables of
 the community [loong64/runner](https://github.com/loong64/runner) distribution.
@@ -290,7 +294,7 @@ source, not on assumed upstream support:
 
 | Component | Audited evidence and remaining boundary |
 | --- | --- |
-| Go 1.26.0 | The Go platform table marks `linux/loong64` cgo-capable and supports PIE; runtime/cgo contains Loong64 assembly. The build CI exercises cgo plus external static PIE linking. |
+| Go 1.26.12 | The Go platform table marks `linux/loong64` cgo-capable and supports PIE; runtime/cgo contains Loong64 assembly. The build CI exercises cgo plus external static PIE linking. |
 | `github.com/cilium/ebpf` v0.22.0 | Little-endian and 64-bit build constraints include `loong64`; generated BPF examples include it. Its syscall-wrapper feature table has no LoongArch prefix, consistent with LoongArch not selecting `ARCH_HAS_SYSCALL_WRAPPER`; native load/attach remains unverified. |
 | `github.com/gojue/ebpfmanager` v0.6.0 | Linux code is not restricted to amd64/arm64. Kprobe resolution first accepts the exact kallsyms symbol used by eCapture; fallback behavior remains unverified on a LoongArch kernel. |
 | libpcap 1.10.4, gitlink `104271ba4a14de6743e43bcf87536786d8fddea4` | Its `config.sub` recognizes `loongarch64`; CI checks Clang 22 configuration and audits every archive member. |

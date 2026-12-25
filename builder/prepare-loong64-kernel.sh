@@ -37,4 +37,15 @@ make -C "$kernel_source" ARCH=loongarch LLVM="-$llvm_major" defconfig
     --disable DEBUG_INFO_REDUCED \
     --disable DRM_LOONGSON
 make -C "$kernel_source" ARCH=loongarch LLVM="-$llvm_major" olddefconfig
-make -C "$kernel_source" ARCH=loongarch LLVM="-$llvm_major" -j"$jobs" vmlinux
+
+# Ubuntu 6.8.0-163 passes a const folio to a non-const folio_size().
+# Keep the warning for this BTF input. Kbuild keys CFLAGS by basename,
+# so check the full target to exclude other memory.o files.
+vmlinux_args=()
+if [[ "$(uname -m)" == x86_64 && "$kernel_version" == 6.8.* ]] &&
+    grep -Fq 'folio_size(struct folio *folio)' "$kernel_source/include/linux/mm.h" &&
+    grep -Fq 'min(upper - addr, folio_size(folio) - offset)' "$kernel_source/mm/memory.c"; then
+    # shellcheck disable=SC2016
+    vmlinux_args+=('CFLAGS_memory.o=$(if $(filter mm/memory.o,$@),-Wno-error=incompatible-pointer-types-discards-qualifiers)')
+fi
+make -C "$kernel_source" ARCH=loongarch LLVM="-$llvm_major" -j"$jobs" "${vmlinux_args[@]}" vmlinux

@@ -193,11 +193,21 @@ if [[ "$ID" == ubuntu ]]; then
 fi
 export PATH=/usr/local/go/bin:/usr/local/bin:/usr/sbin:$PATH
 
-go_version=$(go version 2>/dev/null | awk '{sub(/^go/, "", $3); print $3}' || true)
-if [[ -z "$go_version" || "$(printf '%s\n%s\n' 1.26.0 "$go_version" | sort -V | head -n 1)" != 1.26.0 ]]; then
+if [[ ! -d "$repo_dir" ]]; then
+  git clone --recurse-submodules https://github.com/gojue/ecapture.git "$repo_dir"
+fi
+cd "$repo_dir"
+
+minimum_go=$(awk '$1 == "go" {print $2; exit}' go.mod)
+if [[ ! "$minimum_go" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo 'Expected a Go release version in go.mod' >&2
+  exit 1
+fi
+go_version=$(GOTOOLCHAIN=local go version 2>/dev/null | awk '{sub(/^go/, "", $3); print $3}' || true)
+if [[ -z "$go_version" ]] || ! printf '%s\n' "$minimum_go" "$go_version" | sort -VC; then
   go_archive=$(mktemp "${TMPDIR:-/tmp}/ecapture-go.XXXXXX.tar.gz")
   trap 'rm -f -- "$go_archive"' EXIT
-  wget -O "$go_archive" "https://golang.google.cn/dl/go1.26.0.linux-$host_arch.tar.gz"
+  wget -O "$go_archive" "https://golang.google.cn/dl/go${minimum_go}.linux-$host_arch.tar.gz"
   tar -tzf "$go_archive" >/dev/null
   "${sudo_cmd[@]}" rm -rf /usr/local/go
   "${sudo_cmd[@]}" tar -C /usr/local -xzf "$go_archive"
@@ -206,10 +216,6 @@ if [[ -z "$go_version" || "$(printf '%s\n%s\n' 1.26.0 "$go_version" | sort -V | 
   trap - EXIT
 fi
 
-if [[ ! -d "$repo_dir" ]]; then
-  git clone --recurse-submodules https://github.com/gojue/ecapture.git "$repo_dir"
-fi
-cd "$repo_dir"
 git submodule update --init --recursive
 builder/check-build-environment.sh "$target_arch" linux
 
