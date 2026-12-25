@@ -58,7 +58,9 @@ func parseGoVersion(r string) (*GoVersion, error) {
 		}
 
 		if len(v) >= 2 {
-			minor, err = strconv.Atoi(v[1])
+			// Release candidates and betas have no patch number and put a
+			// suffix on the minor version instead, e.g. "go1.26rc1".
+			minor, err = strconv.Atoi(leadingDigits(v[1]))
 			if err != nil {
 				return nil, err
 			}
@@ -70,4 +72,13 @@ func parseGoVersion(r string) (*GoVersion, error) {
 		}, nil
 	}
 	return nil, ErrVersionNotFound
+}
+
+// leadingDigits returns the decimal digits at the start of s.
+func leadingDigits(s string) string {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return s[:i]
 }
