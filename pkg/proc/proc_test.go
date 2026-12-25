@@ -121,7 +121,8 @@ func TestParseGoVersion(t *testing.T) {
 		})
 	}
 
-	for _, in := range []string{"", "go", "go.1", "gox.y", "go1.x"} {
+	for _, in := range []string{"", "go", "go.1", "gox.y", "go1.x",
+		"go1.26rc1!", "go1.26rc1x", "go1.26!bad", "go1.26rc1.2"} {
 		if _, err := parseGoVersion(in); err == nil {
 			t.Errorf("parseGoVersion(%q) returned no error", in)
 		}

@@ -3,6 +3,7 @@ package proc
 import (
 	"debug/buildinfo"
 	"errors"
+	"go/version"
 	"strconv"
 	"strings"
 )
@@ -58,11 +59,22 @@ func parseGoVersion(r string) (*GoVersion, error) {
 		}
 
 		if len(v) >= 2 {
-			// Release candidates and betas have no patch number and put a
-			// suffix on the minor version instead, e.g. "go1.26rc1".
-			minor, err = strconv.Atoi(leadingDigits(v[1]))
+			minor, err = strconv.Atoi(v[1])
 			if err != nil {
-				return nil, err
+				// Release candidates and betas have no patch number and put a
+				// suffix on the minor version instead, e.g. "go1.26rc1".
+				// version.Lang reduces such versions to "go1.26" and returns
+				// "" for anything it does not recognise as a Go version.
+				lang := version.Lang(ver)
+				if lang == "" {
+					return nil, err
+				}
+				_, langMinor, _ := strings.Cut(lang, ".")
+				m, langErr := strconv.Atoi(langMinor)
+				if langErr != nil {
+					return nil, err
+				}
+				minor = m
 			}
 		}
 
@@ -72,13 +84,4 @@ func parseGoVersion(r string) (*GoVersion, error) {
 		}, nil
 	}
 	return nil, ErrVersionNotFound
-}
-
-// leadingDigits returns the decimal digits at the start of s.
-func leadingDigits(s string) string {
-	i := 0
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		i++
-	}
-	return s[:i]
 }
