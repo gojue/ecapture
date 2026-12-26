@@ -96,3 +96,35 @@ func TestGoVersionAfter(t *testing.T) {
 		})
 	}
 }
+
+func TestParseGoVersion(t *testing.T) {
+	tests := []struct {
+		in    string
+		major int
+		minor int
+	}{
+		{"go1.22.3", 1, 22},
+		{"go1.20", 1, 20},
+		// release candidates and betas carry a suffix on the minor version
+		{"go1.26rc1", 1, 26},
+		{"go1.18beta2", 1, 18},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			v, err := parseGoVersion(tt.in)
+			if err != nil {
+				t.Fatalf("parseGoVersion(%q) error: %v", tt.in, err)
+			}
+			if v.major != tt.major || v.minor != tt.minor {
+				t.Errorf("parseGoVersion(%q) = %d.%d, want %d.%d", tt.in, v.major, v.minor, tt.major, tt.minor)
+			}
+		})
+	}
+
+	for _, in := range []string{"", "go", "go.1", "gox.y", "go1.x",
+		"go1.26rc1!", "go1.26rc1x", "go1.26!bad", "go1.26rc1.2"} {
+		if _, err := parseGoVersion(in); err == nil {
+			t.Errorf("parseGoVersion(%q) returned no error", in)
+		}
+	}
+}
